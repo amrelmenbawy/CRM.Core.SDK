@@ -1,0 +1,39 @@
+<Project>
+  <!--
+    Shared build and NuGet package settings for every project in the repo.
+    Package-specific settings (PackageId, Description, README) live in each library's .csproj.
+  -->
+  <PropertyGroup>
+    <!--
+      Local and CI builds produce 0.1.0-dev. Releases set the real version from the git tag
+      (see .github/workflows/publish.yml), so this number is not bumped by hand.
+    -->
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionSuffix>dev</VersionSuffix>
+
+    <Authors>Excp</Authors>
+    <Company>Excp</Company>
+    <Product>Excp.Crm</Product>
+    <Copyright>Copyright © Excp</Copyright>
+    <PackageTags>dynamics-crm;dynamics-365;customer-engagement;on-premises;webapi;odata;xrm;organization-service</PackageTags>
+    <PackageProjectUrl>https://github.com/amrelmenbawy/CRM.Core.SDK</PackageProjectUrl>
+    <PackageReleaseNotes>https://github.com/amrelmenbawy/CRM.Core.SDK/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <!-- Links the package to this repository in GitHub Packages and in the .nuspec. -->
+    <RepositoryUrl>https://github.com/amrelmenbawy/CRM.Core.SDK</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+
+    <!-- Only the two libraries opt in (IsPackable=true in their .csproj). -->
+    <IsPackable>false</IsPackable>
+
+    <!-- XML docs ship in the package for IntelliSense. Missing comments are a known gap, not a build break. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <!-- Debugging into the package: PDB inside the DLL, Source Link to the exact commit on GitHub. -->
+    <DebugType>embedded</DebugType>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

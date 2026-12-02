@@ -90,17 +90,39 @@ public class SdkTypeTests
         Assert.Equal("account", byAttribute.EntityName);
     }
 
+    /// <summary>
+    /// Microsoft.Xrm.Sdk.Query.ConditionOperator members in value order (0..89), from
+    /// https://learn.microsoft.com/dotnet/api/microsoft.xrm.sdk.query.conditionoperator.
+    /// </summary>
+    private const string MicrosoftConditionOperators =
+        "Equal NotEqual GreaterThan LessThan GreaterEqual LessEqual Like NotLike In NotIn Between NotBetween Null " +
+        "NotNull Yesterday Today Tomorrow Last7Days Next7Days LastWeek ThisWeek NextWeek LastMonth ThisMonth " +
+        "NextMonth On OnOrBefore OnOrAfter LastYear ThisYear NextYear LastXHours NextXHours LastXDays NextXDays " +
+        "LastXWeeks NextXWeeks LastXMonths NextXMonths LastXYears NextXYears EqualUserId NotEqualUserId " +
+        "EqualBusinessId NotEqualBusinessId ChildOf Mask NotMask MasksSelect Contains DoesNotContain " +
+        "EqualUserLanguage NotOn OlderThanXMonths BeginsWith DoesNotBeginWith EndsWith DoesNotEndWith ThisFiscalYear " +
+        "ThisFiscalPeriod NextFiscalYear NextFiscalPeriod LastFiscalYear LastFiscalPeriod LastXFiscalYears " +
+        "LastXFiscalPeriods NextXFiscalYears NextXFiscalPeriods InFiscalYear InFiscalPeriod InFiscalPeriodAndYear " +
+        "InOrBeforeFiscalPeriodAndYear InOrAfterFiscalPeriodAndYear EqualUserTeams EqualUserOrUserTeams Under " +
+        "NotUnder UnderOrEqual Above AboveOrEqual EqualUserOrUserHierarchy EqualUserOrUserHierarchyAndTeams " +
+        "OlderThanXYears OlderThanXWeeks OlderThanXDays OlderThanXHours OlderThanXMinutes ContainValues " +
+        "DoesNotContainValues EqualRoleBusinessId";
+
     [Fact]
-    public void Original_condition_operator_values_are_unchanged_and_new_ones_are_appended()
+    public void Condition_operator_names_and_values_match_microsoft_xrm_sdk()
     {
-        // Migrated code may have persisted these numbers; the original members keep their values.
-        Assert.Equal(0, (int)ConditionOperator.Equal);
-        Assert.Equal(12, (int)ConditionOperator.Null);
-        Assert.Equal(18, (int)ConditionOperator.Between);
-        Assert.Equal(50, (int)ConditionOperator.EqualUserOrUserTeams);
-        Assert.Equal(51, (int)ConditionOperator.EqualUserId);
-        Assert.Equal(56, (int)ConditionOperator.NotBetween);
-        Assert.Equal(59, (int)ConditionOperator.OlderThanXMonths);
+        var expected = MicrosoftConditionOperators
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select((name, value) => $"{name}={value}")
+            .ToArray();
+        var actual = Enum.GetValues<ConditionOperator>()
+            .OrderBy(value => (int)value)
+            .Select(value => $"{value}={(int)value}")
+            .ToArray();
+
+        Assert.Equal(expected, actual);
+        Assert.Equal(8, (int)ConditionOperator.In);
+        Assert.Equal(49, (int)ConditionOperator.Contains);
     }
 
     [Fact]

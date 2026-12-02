@@ -46,6 +46,16 @@ public class FetchXmlOperatorTests
     [InlineData(ConditionOperator.EqualUserLanguage, "eq-userlanguage")]
     [InlineData(ConditionOperator.EqualUserTeams, "eq-userteams")]
     [InlineData(ConditionOperator.EqualUserOrUserTeams, "eq-useroruserteams")]
+    [InlineData(ConditionOperator.EqualUserOrUserHierarchy, "eq-useroruserhierarchy")]
+    [InlineData(ConditionOperator.EqualUserOrUserHierarchyAndTeams, "eq-useroruserhierarchyandteams")]
+    [InlineData(ConditionOperator.Last7Days, "last-seven-days")]
+    [InlineData(ConditionOperator.Next7Days, "next-seven-days")]
+    [InlineData(ConditionOperator.ThisFiscalYear, "this-fiscal-year")]
+    [InlineData(ConditionOperator.ThisFiscalPeriod, "this-fiscal-period")]
+    [InlineData(ConditionOperator.NextFiscalYear, "next-fiscal-year")]
+    [InlineData(ConditionOperator.NextFiscalPeriod, "next-fiscal-period")]
+    [InlineData(ConditionOperator.LastFiscalYear, "last-fiscal-year")]
+    [InlineData(ConditionOperator.LastFiscalPeriod, "last-fiscal-period")]
     public void Operators_without_a_value_send_no_value(ConditionOperator conditionOperator, string expected)
         => Assert.Equal($"<condition attribute=\"x\" operator=\"{expected}\" />", ConditionXml(conditionOperator));
 
@@ -66,14 +76,60 @@ public class FetchXmlOperatorTests
     [InlineData(ConditionOperator.OlderThanXWeeks, "olderthan-x-weeks")]
     [InlineData(ConditionOperator.OlderThanXMonths, "olderthan-x-months")]
     [InlineData(ConditionOperator.OlderThanXYears, "olderthan-x-years")]
+    [InlineData(ConditionOperator.LastXFiscalYears, "last-x-fiscal-years")]
+    [InlineData(ConditionOperator.LastXFiscalPeriods, "last-x-fiscal-periods")]
+    [InlineData(ConditionOperator.NextXFiscalYears, "next-x-fiscal-years")]
+    [InlineData(ConditionOperator.NextXFiscalPeriods, "next-x-fiscal-periods")]
+    [InlineData(ConditionOperator.InFiscalYear, "in-fiscal-year")]
+    [InlineData(ConditionOperator.InFiscalPeriod, "in-fiscal-period")]
     public void Relative_date_operators_send_their_count(ConditionOperator conditionOperator, string expected)
         => Assert.Equal($"<condition attribute=\"x\" operator=\"{expected}\" value=\"3\" />", ConditionXml(conditionOperator, 3));
 
     [Theory]
-    [InlineData(ConditionOperator.Last7Days, "last-x-days")]
-    [InlineData(ConditionOperator.Next7Days, "next-x-days")]
-    public void Seven_day_operators_become_x_days_with_seven(ConditionOperator conditionOperator, string expected)
-        => Assert.Equal($"<condition attribute=\"x\" operator=\"{expected}\" value=\"7\" />", ConditionXml(conditionOperator));
+    [InlineData(ConditionOperator.Under, "under")]
+    [InlineData(ConditionOperator.NotUnder, "not-under")]
+    [InlineData(ConditionOperator.UnderOrEqual, "eq-or-under")]
+    [InlineData(ConditionOperator.Above, "above")]
+    [InlineData(ConditionOperator.AboveOrEqual, "eq-or-above")]
+    public void Hierarchy_operators_send_the_record_id(ConditionOperator conditionOperator, string expected)
+    {
+        var id = Guid.Parse("11111111-2222-3333-4444-555555555555");
+
+        Assert.Equal(
+            $"<condition attribute=\"x\" operator=\"{expected}\" value=\"{id}\" />",
+            ConditionXml(conditionOperator, id));
+    }
+
+    [Theory]
+    [InlineData(ConditionOperator.InFiscalPeriodAndYear, "in-fiscal-period-and-year")]
+    [InlineData(ConditionOperator.InOrBeforeFiscalPeriodAndYear, "in-or-before-fiscal-period-and-year")]
+    [InlineData(ConditionOperator.InOrAfterFiscalPeriodAndYear, "in-or-after-fiscal-period-and-year")]
+    public void Fiscal_period_and_year_operators_send_two_value_elements(ConditionOperator conditionOperator, string expected)
+        => Assert.Equal(
+            $"<condition attribute=\"x\" operator=\"{expected}\"><value>3</value><value>2026</value></condition>",
+            ConditionXml(conditionOperator, 3, 2026));
+
+    [Theory]
+    [InlineData(ConditionOperator.ContainValues, "contain-values")]
+    [InlineData(ConditionOperator.DoesNotContainValues, "not-contain-values")]
+    public void Multi_select_operators_send_one_value_element_per_option(ConditionOperator conditionOperator, string expected)
+        => Assert.Equal(
+            $"<condition attribute=\"x\" operator=\"{expected}\"><value>1</value><value>2</value></condition>",
+            ConditionXml(conditionOperator, 1, 2));
+
+    [Theory]
+    [InlineData(ConditionOperator.ChildOf)]
+    [InlineData(ConditionOperator.Mask)]
+    [InlineData(ConditionOperator.NotMask)]
+    [InlineData(ConditionOperator.MasksSelect)]
+    [InlineData(ConditionOperator.NotOn)]
+    [InlineData(ConditionOperator.EqualRoleBusinessId)]
+    public void Operators_missing_from_the_fetchxml_reference_throw_instead_of_being_dropped(ConditionOperator conditionOperator)
+    {
+        var error = Assert.Throws<NotSupportedException>(() => ConditionXml(conditionOperator, 1));
+
+        Assert.Contains(conditionOperator.ToString(), error.Message);
+    }
 
     [Theory]
     [InlineData(ConditionOperator.Equal, "eq", "5")]
@@ -102,9 +158,14 @@ public class FetchXmlOperatorTests
             ConditionXml(conditionOperator, 10, 20));
 
     [Fact]
-    public void Every_condition_operator_has_a_fetchxml_translation()
+    public void Every_other_condition_operator_has_a_fetchxml_translation()
     {
-        foreach (var conditionOperator in Enum.GetValues<ConditionOperator>())
+        var unsupported = new[]
+        {
+            ConditionOperator.ChildOf, ConditionOperator.Mask, ConditionOperator.NotMask,
+            ConditionOperator.MasksSelect, ConditionOperator.NotOn, ConditionOperator.EqualRoleBusinessId
+        };
+        foreach (var conditionOperator in Enum.GetValues<ConditionOperator>().Except(unsupported))
         {
             var xml = ConditionXml(conditionOperator, 1, 2);
             Assert.Contains("operator=\"", xml);

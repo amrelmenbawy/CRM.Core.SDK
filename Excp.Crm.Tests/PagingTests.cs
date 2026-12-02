@@ -5,8 +5,9 @@ using Excp.Crm.WebApi;
 namespace Excp.Crm.Tests;
 
 /// <summary>
-/// Paging: PageInfo and caller-paged FetchXML return one page with MoreRecords and the paging
-/// cookie (SDK semantics); unpaged queries read every page. All against the fake CRM.
+/// Paging, SDK semantics: every RetrieveMultiple sends one request and returns that page with
+/// MoreRecords and the paging cookie (CRM's default page is 5,000 rows). The client's read-all
+/// helper is tested separately. All against the fake CRM.
 /// </summary>
 public class PagingTests
 {
@@ -81,19 +82,68 @@ public class PagingTests
     }
 
     [Fact]
-    public void Unpaged_query_follows_the_paging_cookie_across_pages()
+    public void Unpaged_query_returns_the_first_page_with_more_records_and_the_cookie_like_the_sdk()
     {
         var (service, crm, _) = TestCrm.Create();
+        AddAccount(crm).OnGet("accounts?fetchXml=",
+            Page(TestCrm.AccountRows(1, 2), more: true, FakeCrmHandler.PagingCookieAnnotation(Cookie, 2)));
+
+        var result = service.RetrieveMultiple(new QueryExpression("account") { ColumnSet = new ColumnSet("name") });
+
+        var fetch = TestCrm.FetchXmlOf(Assert.Single(TestCrm.FetchRequests(crm)));
+        Assert.DoesNotContain("page=", fetch);
+        Assert.DoesNotContain("count=", fetch);
+        Assert.Equal(2, result.Entities.Count);
+        Assert.True(result.MoreRecords);
+        Assert.Equal(Cookie, result.PagingCookie);
+        Assert.Equal(-1, result.TotalRecordCount);
+    }
+
+    [Fact]
+    public void Unpaged_query_without_annotations_reports_more_records_when_the_default_page_is_full()
+    {
+        var (service, crm, _) = TestCrm.Create();
+        AddAccount(crm).OnGet("accounts?fetchXml=", Page(TestCrm.AccountRows(1, CrmWebApiClient.DefaultPageSize), more: null));
+
+        var result = service.RetrieveMultiple(new QueryExpression("account") { ColumnSet = new ColumnSet("name") });
+
+        Assert.Equal(CrmWebApiClient.DefaultPageSize, result.Entities.Count);
+        Assert.True(result.MoreRecords);
+        Assert.Single(TestCrm.FetchRequests(crm));
+    }
+
+    [Fact]
+    public async Task Client_read_all_helper_still_follows_the_paging_cookie_across_pages()
+    {
+        var (_, crm, client) = TestCrm.Create();
         AddAccount(crm).On("GET", "accounts?fetchXml=", (request, _) =>
             Uri.UnescapeDataString(request.RequestUri!.Query).Contains("paging-cookie", StringComparison.Ordinal)
                 ? FakeCrmHandler.Json(Page(TestCrm.AccountRows(3, 1), more: false))
                 : FakeCrmHandler.Json(Page(TestCrm.AccountRows(1, 2), more: true, FakeCrmHandler.PagingCookieAnnotation(Cookie, 2))));
 
-        var result = service.RetrieveMultiple(new QueryExpression("account") { ColumnSet = new ColumnSet("name") });
+        var rows = await client.RetrieveMultipleAsync(
+            "account",
+            "<fetch><entity name=\"account\"><attribute name=\"name\" /></entity></fetch>",
+            CancellationToken.None);
 
-        Assert.Equal(3, result.Entities.Count);
+        Assert.Equal(3, rows.Count);
         Assert.Equal(2, TestCrm.FetchRequests(crm).Count);
-        Assert.False(result.MoreRecords);
+    }
+
+    [Fact]
+    public void Return_total_record_count_is_requested_and_read_like_the_sdk()
+    {
+        var (service, crm, _) = TestCrm.Create();
+        AddAccount(crm).OnGet("accounts?fetchXml=",
+            """{"value":[],"@Microsoft.Dynamics.CRM.totalrecordcount":5000,"@Microsoft.Dynamics.CRM.totalrecordcountlimitexceeded":true}""");
+        var query = new QueryExpression("account") { ColumnSet = new ColumnSet("name") };
+        query.PageInfo.ReturnTotalRecordCount = true;
+
+        var result = service.RetrieveMultiple(query);
+
+        Assert.Contains("returntotalrecordcount=\"true\"", TestCrm.FetchXmlOf(Assert.Single(TestCrm.FetchRequests(crm))));
+        Assert.Equal(5000, result.TotalRecordCount);
+        Assert.True(result.TotalRecordCountLimitExceeded);
     }
 
     [Fact]
@@ -151,19 +201,19 @@ public class PagingTests
     }
 
     [Fact]
-    public void Unpaged_FetchExpression_reads_every_page()
+    public void Unpaged_FetchExpression_returns_one_page_with_the_cookie_like_the_sdk()
     {
         var (service, crm, _) = TestCrm.Create();
-        AddAccount(crm).On("GET", "accounts?fetchXml=", (request, _) =>
-            Uri.UnescapeDataString(request.RequestUri!.Query).Contains("page=\"1\"", StringComparison.Ordinal)
-                ? FakeCrmHandler.Json(Page(TestCrm.AccountRows(1, 2), more: true, FakeCrmHandler.PagingCookieAnnotation(Cookie, 2)))
-                : FakeCrmHandler.Json(Page(TestCrm.AccountRows(3, 2), more: false)));
+        AddAccount(crm).OnGet("accounts?fetchXml=",
+            Page(TestCrm.AccountRows(1, 2), more: true, FakeCrmHandler.PagingCookieAnnotation(Cookie, 2)));
+        const string fetchXml = "<fetch><entity name=\"account\"><attribute name=\"name\" /></entity></fetch>";
 
-        var result = service.RetrieveMultiple(new FetchExpression(
-            "<fetch><entity name=\"account\"><attribute name=\"name\" /></entity></fetch>"));
+        var result = service.RetrieveMultiple(new FetchExpression(fetchXml));
 
-        Assert.Equal(4, result.Entities.Count);
-        Assert.False(result.MoreRecords);
+        Assert.Equal(fetchXml, TestCrm.FetchXmlOf(Assert.Single(TestCrm.FetchRequests(crm))));
+        Assert.Equal(2, result.Entities.Count);
+        Assert.True(result.MoreRecords);
+        Assert.Equal(Cookie, result.PagingCookie);
     }
 
     [Fact]
@@ -192,7 +242,7 @@ public class PagingTests
     }
 
     [Fact]
-    public void Empty_page_ends_an_unpaged_read()
+    public void Unpaged_query_sends_one_request_even_when_the_page_is_empty()
     {
         var (service, crm, _) = TestCrm.Create();
         AddAccount(crm).OnGet("accounts?fetchXml=", Page(string.Empty, more: true));

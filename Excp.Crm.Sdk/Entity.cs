@@ -28,7 +28,7 @@ public class Entity
     /// <summary>Formatted display values returned by CRM, keyed by attribute logical name.</summary>
     public FormattedValueCollection FormattedValues { get; } = new();
 
-    /// <summary>Related records retrieved through <see cref="RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
+    /// <summary>Related records retrieved through <see cref="Messages.RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
     public Dictionary<Relationship, EntityCollection> RelatedEntities { get; } = new();
 
     public object? this[string attributeName]
@@ -127,7 +127,14 @@ public sealed class EntityCollection
     /// <summary>The paging cookie for the next page, as the SDK returns it (decoded &lt;cookie&gt; XML).</summary>
     public string? PagingCookie { get; set; }
 
+    /// <summary>
+    /// Total rows matching the query when <c>PagingInfo.ReturnTotalRecordCount</c> was set
+    /// (CRM counts up to 5,000); -1 otherwise, like the SDK.
+    /// </summary>
     public int TotalRecordCount { get; set; }
+
+    /// <summary>True when the total exceeded the 5,000 rows CRM counts.</summary>
+    public bool TotalRecordCountLimitExceeded { get; set; }
 
     public Entity this[int index]
     {

@@ -55,8 +55,9 @@ var result = _crm.Service.RetrieveMultiple(query);
 
 **Queries:** `QueryExpression`, `QueryByAttribute`, `FetchExpression` (raw FetchXML).
 
-- `ColumnSet` (columns or all), nested `FilterExpression` (and/or), `LinkEntity` (inner, outer, natural; nested; alias; columns; link criteria; link orders), `Orders`, `Distinct`, `TopCount`, `PageInfo` (server paging with `PagingCookie` and `MoreRecords`, like the SDK).
-- Condition operators: `Equal`, `NotEqual`, `In`, `NotIn`, `Like`, `NotLike`, `BeginsWith`, `DoesNotBeginWith`, `EndsWith`, `DoesNotEndWith`, `Contains`, `DoesNotContain`, `Null`, `NotNull`, `GreaterThan`, `LessThan`, `GreaterEqual`, `LessEqual`, `Between`, `On`, `OnOrAfter`, `OnOrBefore`, `Yesterday`, `Today`, `Tomorrow`, `Last7Days`, `Next7Days`, `LastWeek`, `ThisWeek`, `NextWeek`, `LastMonth`, `ThisMonth`, `NextMonth`, `LastYear`, `ThisYear`, `NextYear`, `LastX/NextX Hours/Days/Weeks/Months/Years`, `OlderThanX Minutes/Hours/Days/Weeks/Months/Years`, `EqualUserTeams`, `EqualUserOrUserTeams`, `EqualUserId`, `NotEqualUserId`, `EqualBusinessId`, `NotEqualBusinessId`, `EqualUserLanguage`, `NotBetween`. That is every `ConditionOperator` member; a test checks it stays that way. FetchXML names follow Microsoft's [operator reference](https://learn.microsoft.com/power-apps/developer/data-platform/fetchxml/reference/operators).
+- `ColumnSet` (columns or all), nested `FilterExpression` (and/or), `LinkEntity` (inner, outer, natural; nested; alias; columns; link criteria; link orders), `Orders`, `Distinct`, `TopCount`, `PageInfo` (server paging with `PagingCookie` and `MoreRecords`, and `ReturnTotalRecordCount` → `TotalRecordCount`, like the SDK).
+- Every `RetrieveMultiple` sends one request and returns one page, like the SDK: without `PageInfo` that is CRM's default page of up to 5,000 rows, with `MoreRecords` and `PagingCookie` set so the usual SDK paging loop reads the rest. `TotalRecordCount` is -1 unless `ReturnTotalRecordCount` is set. (`CrmWebApiClient.RetrieveMultipleAsync` is a separate helper that reads every page.)
+- `ConditionOperator` has the same member names and numeric values as `Microsoft.Xrm.Sdk.Query.ConditionOperator` (0–89); a test pins all 90 against Microsoft's table. Every member translates to FetchXML except `ChildOf`, `Mask`, `NotMask`, `MasksSelect`, `NotOn` and `EqualRoleBusinessId`, which are not in Microsoft's FetchXML [operator reference](https://learn.microsoft.com/power-apps/developer/data-platform/fetchxml/reference/operators) and throw `NotSupportedException`. This includes the fiscal-period operators, the hierarchy operators (`Under`, `Above`, ...), `ContainValues`/`DoesNotContainValues` for multi-select columns, and `Last7Days`/`Next7Days` (sent as `last-seven-days`/`next-seven-days`).
 - Date values in conditions: UTC and local `DateTime`s are sent as UTC (`2026-01-15T21:30:00Z`); `Unspecified` ones are sent without a zone and CRM reads them in the service account's time zone. `On`/`OnOrAfter`/`OnOrBefore` send the date only.
 - Any other operator, or an order on an unknown alias, **throws `NotSupportedException`**. It never returns different rows silently.
 
@@ -88,10 +89,8 @@ var result = _crm.Service.RetrieveMultiple(query);
 
 | Area | Microsoft SDK | Excp.Crm |
 |---|---|---|
-| `RetrieveMultiple` without `PageInfo`/`TopCount` | First 5,000 rows + `MoreRecords` | **All** rows (follows the paging cookie, or page numbers when the org gives no cookie). Kept for the ported code that relies on it; changing it is a pending decision. |
 | `PageInfo` | Server paging, `PagingCookie`, `MoreRecords` | Same: one page per call, `PagingCookie` and `MoreRecords` set from CRM's answer. |
-| `FetchExpression` | Server paging | FetchXML with `page`, `count` or `paging-cookie` is sent as written and returns one page; FetchXML without them returns all rows; `top` and aggregate queries are read once. |
-| `ConditionOperator` numbers | Microsoft's values | Different numbers (members were added in a different order). Only matters if code stores or casts the numbers; aligning them is a breaking change awaiting a decision. |
+| `Contains`, `DoesNotContain` | Full-text search (full-text indexed columns only) | `like '%value%'` on any string column. |
 | `BeginsWith`, `EndsWith`, `Contains` (and negations) | Server operators | Sent as `like`/`not-like` with `%`, so `%`, `_` and `[` in the value act as wildcards. |
 | Multi-select option sets | `OptionSetValueCollection` | Not modelled: the value is the string CRM returns (`"1,2"`). |
 | Activity parties (`to`, `from`, `requiredattendees`, ...) | `EntityCollection` of `activityparty` | Not supported on write (throws). |

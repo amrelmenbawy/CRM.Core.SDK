@@ -33,7 +33,9 @@ public sealed class CrmWebApiClient : IDisposable
         "odata.include-annotations=\"OData.Community.Display.V1.FormattedValue," +
         "Microsoft.Dynamics.CRM.lookuplogicalname," +
         "Microsoft.Dynamics.CRM.fetchxmlpagingcookie," +
-        "Microsoft.Dynamics.CRM.morerecords\"";
+        "Microsoft.Dynamics.CRM.morerecords," +
+        "Microsoft.Dynamics.CRM.totalrecordcount," +
+        "Microsoft.Dynamics.CRM.totalrecordcountlimitexceeded\"";
 
     internal const string FormattedValuesPreference =
         "odata.include-annotations=\"OData.Community.Display.V1.FormattedValue\"";
@@ -1397,9 +1399,10 @@ public sealed class CrmWebApiClient : IDisposable
     }
 
     /// <summary>
-    /// SDK semantics for raw FetchXML: when the caller set <c>page</c>, <c>count</c> or
-    /// <c>paging-cookie</c>, exactly that page is returned with <see cref="CrmFetchPage.MoreRecords"/>
-    /// and the paging cookie. Otherwise every page is read (this layer's documented default).
+    /// Client helper (not the SDK path): when the FetchXML sets <c>page</c>, <c>count</c> or
+    /// <c>paging-cookie</c>, exactly that page is returned; otherwise every page is read and
+    /// returned together. <see cref="WebApiOrganizationService.RetrieveMultipleAsync"/> instead
+    /// returns one page, like the SDK.
     /// </summary>
     public async Task<CrmFetchPage> RetrieveMultiplePageAsync(
         string rootEntityLogicalName,
@@ -1453,7 +1456,19 @@ public sealed class CrmWebApiClient : IDisposable
             moreRecords = !shape.Unpaged && records.Count > 0 && records.Count >= shape.PageSize;
         }
 
-        return new CrmFetchPage(records, moreRecords, pagingCookie);
+        var totalRecordCount = root.TryGetProperty("@Microsoft.Dynamics.CRM.totalrecordcount", out var total)
+                               && total.ValueKind == JsonValueKind.Number
+                               && total.TryGetInt32(out var totalValue)
+            ? totalValue
+            : -1;
+        var limitExceeded = root.TryGetProperty("@Microsoft.Dynamics.CRM.totalrecordcountlimitexceeded", out var exceeded)
+                            && exceeded.ValueKind == JsonValueKind.True;
+
+        return new CrmFetchPage(records, moreRecords, pagingCookie)
+        {
+            TotalRecordCount = totalRecordCount,
+            TotalRecordCountLimitExceeded = limitExceeded
+        };
     }
 
     private readonly record struct PagingShape(bool CallerPaged, bool Unpaged, int PageSize);
@@ -1619,7 +1634,14 @@ public sealed class CrmWebApiClient : IDisposable
 public sealed record CrmEntitySetInfo(string EntitySetName, string PrimaryIdAttribute);
 
 /// <summary>One page of FetchXML results with CRM's paging state, as the SDK's EntityCollection reports it.</summary>
-public sealed record CrmFetchPage(IReadOnlyList<JsonElement> Records, bool MoreRecords, string? PagingCookie);
+public sealed record CrmFetchPage(IReadOnlyList<JsonElement> Records, bool MoreRecords, string? PagingCookie)
+{
+    /// <summary>CRM's total row count when the FetchXML set <c>returntotalrecordcount</c>; -1 otherwise.</summary>
+    public int TotalRecordCount { get; init; } = -1;
+
+    /// <summary>True when the total exceeded what CRM counts.</summary>
+    public bool TotalRecordCountLimitExceeded { get; init; }
+}
 
 /// <summary>Which read annotations an org's gateway accepts; lower levels are fallbacks.</summary>
 internal enum AnnotationLevel
