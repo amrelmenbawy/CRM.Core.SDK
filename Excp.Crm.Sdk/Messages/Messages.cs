@@ -86,6 +86,9 @@ public sealed class ExecuteMultipleRequest : OrganizationRequest
 public sealed class ExecuteMultipleResponse : OrganizationResponse
 {
     public List<ExecuteMultipleResponseItem> Responses { get; } = new();
+
+    /// <summary>True when at least one request failed, like the SDK's <c>IsFaulted</c>.</summary>
+    public bool IsFaulted => Responses.Exists(item => item.Fault is not null);
 }
 
 public sealed class ExecuteWorkflowRequest : OrganizationRequest
@@ -101,6 +104,8 @@ public sealed class ExecuteWorkflowRequest : OrganizationRequest
 
 public sealed class ExecuteWorkflowResponse : OrganizationResponse
 {
+    /// <summary>The system job (asyncoperation) id CRM created, or <see cref="Guid.Empty"/> if CRM did not return it.</summary>
+    public Guid Id => Results.TryGetValue("Id", out var value) && value is Guid id ? id : Guid.Empty;
 }
 
 public sealed class CalculateRollupFieldRequest : OrganizationRequest
@@ -116,7 +121,16 @@ public sealed class CalculateRollupFieldRequest : OrganizationRequest
 
 public sealed class CalculateRollupFieldResponse : OrganizationResponse
 {
-    public decimal CalculateRollupField => Convert.ToDecimal(Results["CalculateRollupField"]);
+    /// <summary>The target record with the recalculated rollup column, like the SDK's response.</summary>
+    public Entity Entity => (Entity)Results["Entity"]!;
+
+    /// <summary>
+    /// Kept for code written against earlier versions of this layer: the rollup value as a
+    /// decimal (Money is unwrapped), or 0 when the column is empty or not numeric.
+    /// </summary>
+    public decimal CalculateRollupField => Results.TryGetValue("CalculateRollupField", out var value) && value is not null
+        ? Convert.ToDecimal(value, System.Globalization.CultureInfo.InvariantCulture)
+        : 0m;
 }
 
 public sealed class SetStateRequest : OrganizationRequest

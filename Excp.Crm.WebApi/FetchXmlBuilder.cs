@@ -24,11 +24,9 @@ public static class FetchXmlBuilder
         {
             fetch.Add(new XAttribute("top", query.TopCount));
         }
-        else if (query.PageInfo is { Count: > 0, PageNumber: > 0 } paging)
+        else
         {
-            // The gateway slices pages in memory; cap the fetch at the last record of the
-            // requested page so a page-50 request does not download the whole table.
-            fetch.Add(new XAttribute("top", paging.PageNumber * paging.Count));
+            AddPaging(fetch, query.PageInfo);
         }
 
         var entity = new XElement("entity", new XAttribute("name", query.EntityName));
@@ -68,7 +66,8 @@ public static class FetchXmlBuilder
         var expression = new QueryExpression(query.EntityName)
         {
             ColumnSet = query.ColumnSet,
-            TopCount = query.TopCount
+            TopCount = query.TopCount,
+            PageInfo = query.PageInfo
         };
         for (var index = 0; index < query.Attributes.Count; index++)
         {
@@ -82,6 +81,26 @@ public static class FetchXmlBuilder
         }
 
         return Build(expression);
+    }
+
+    /// <summary>
+    /// SDK paging → FetchXML paging. A <see cref="PagingInfo.Count"/> above 0 asks for exactly one
+    /// page: <c>page</c>, <c>count</c> and, from the second page on, the caller's paging cookie.
+    /// CRM then reports whether more rows exist, like the SDK. Count 0 means "no paging requested".
+    /// </summary>
+    private static void AddPaging(XElement fetch, PagingInfo? paging)
+    {
+        if (paging is not { Count: > 0 })
+        {
+            return;
+        }
+
+        fetch.Add(new XAttribute("page", Math.Max(paging.PageNumber, 1)));
+        fetch.Add(new XAttribute("count", paging.Count));
+        if (!string.IsNullOrWhiteSpace(paging.PagingCookie))
+        {
+            fetch.Add(new XAttribute("paging-cookie", paging.PagingCookie));
+        }
     }
 
     private static void AddColumns(XElement parent, ColumnSet columnSet)
@@ -153,7 +172,9 @@ public static class FetchXmlBuilder
 
                 return element;
             case ConditionOperator.Between:
-                element.AddAttribute("operator", "between");
+            case ConditionOperator.NotBetween:
+                element.AddAttribute("operator",
+                    condition.Operator == ConditionOperator.Between ? "between" : "not-between");
                 element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(0))));
                 element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(1))));
                 return element;
@@ -181,6 +202,9 @@ public static class FetchXmlBuilder
             case ConditionOperator.NextXDays:
             case ConditionOperator.LastXWeeks:
             case ConditionOperator.NextXWeeks:
+            case ConditionOperator.LastXMonths:
+            case ConditionOperator.NextXMonths:
+            case ConditionOperator.OlderThanXMonths:
             case ConditionOperator.LastXYears:
             case ConditionOperator.NextXYears:
             case ConditionOperator.OlderThanXMinutes:
@@ -217,7 +241,11 @@ public static class FetchXmlBuilder
         ConditionOperator.Yesterday or ConditionOperator.Today or ConditionOperator.Tomorrow or
         ConditionOperator.ThisWeek or ConditionOperator.ThisMonth or ConditionOperator.ThisYear or
         ConditionOperator.NextWeek or ConditionOperator.NextMonth or ConditionOperator.NextYear or
-        ConditionOperator.EqualUserTeams or ConditionOperator.EqualUserOrUserTeams;
+        ConditionOperator.LastWeek or ConditionOperator.LastMonth or ConditionOperator.LastYear or
+        ConditionOperator.EqualUserTeams or ConditionOperator.EqualUserOrUserTeams or
+        ConditionOperator.EqualUserId or ConditionOperator.NotEqualUserId or
+        ConditionOperator.EqualBusinessId or ConditionOperator.NotEqualBusinessId or
+        ConditionOperator.EqualUserLanguage;
 
     /// <summary>Numbers unaliased link-entities the way the SDK names them: account1, contact2, ...</summary>
     private sealed class LinkCounter
@@ -302,6 +330,11 @@ public static class FetchXmlBuilder
         ConditionOperator.NextYear => "next-year",
         ConditionOperator.EqualUserTeams => "eq-userteams",
         ConditionOperator.EqualUserOrUserTeams => "eq-useroruserteams",
+        ConditionOperator.EqualUserId => "eq-userid",
+        ConditionOperator.NotEqualUserId => "ne-userid",
+        ConditionOperator.EqualBusinessId => "eq-businessid",
+        ConditionOperator.NotEqualBusinessId => "ne-businessid",
+        ConditionOperator.EqualUserLanguage => "eq-userlanguage",
         _ => throw new NotSupportedException(
             $"Condition operator '{conditionOperator}' has no FetchXML translation yet.")
     };
@@ -314,6 +347,9 @@ public static class FetchXmlBuilder
         ConditionOperator.NextXDays => "next-x-days",
         ConditionOperator.LastXWeeks => "last-x-weeks",
         ConditionOperator.NextXWeeks => "next-x-weeks",
+        ConditionOperator.LastXMonths => "last-x-months",
+        ConditionOperator.NextXMonths => "next-x-months",
+        ConditionOperator.OlderThanXMonths => "olderthan-x-months",
         ConditionOperator.LastXYears => "last-x-years",
         ConditionOperator.NextXYears => "next-x-years",
         ConditionOperator.OlderThanXMinutes => "olderthan-x-minutes",
@@ -330,7 +366,7 @@ public static class FetchXmlBuilder
         null => string.Empty,
         EntityReference reference => reference.Id.ToString("D"),
         Guid guid => guid.ToString("D"),
-        DateTime dateTime => dateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+        DateTime dateTime => FormatDateTime(dateTime),
         bool boolean => boolean ? "1" : "0",
         Money money => money.Value.ToString(CultureInfo.InvariantCulture),
         OptionSetValue optionSet => optionSet.Value.ToString(CultureInfo.InvariantCulture),
@@ -339,6 +375,19 @@ public static class FetchXmlBuilder
         float floatValue => floatValue.ToString("R", CultureInfo.InvariantCulture),
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? string.Empty
+    };
+
+    /// <summary>
+    /// A FetchXML date value with no time-zone designator is read in the calling CRM user's
+    /// time zone. UTC and local values are therefore sent in UTC with a "Z" suffix so they mean
+    /// the same instant whatever the service account's time-zone setting. Unspecified values
+    /// keep the designator-free form (CRM user's local time), as before.
+    /// </summary>
+    private static string FormatDateTime(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc => value.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+        DateTimeKind.Local => value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+        _ => value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
     };
 
     private static XElement AddAttribute(this XElement element, string name, string value)

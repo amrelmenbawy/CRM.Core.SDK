@@ -47,8 +47,9 @@ public sealed class WebApiOrganizationService : IOrganizationService
     public async Task<Guid> CreateAsync(Entity entity, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entity);
-        var payload = await BuildPayloadAsync(entity, cancellationToken);
-        return await _client.CreateAsync(entity.LogicalName, payload, cancellationToken);
+        // A null lookup on create simply stays unset, so LookupsToClear is ignored here.
+        var plan = await BuildWritePlanAsync(entity, cancellationToken);
+        return await _client.CreateAsync(entity.LogicalName, plan.Payload, cancellationToken);
     }
 
     public Entity Retrieve(string entityName, Guid id, ColumnSet columnSet)
@@ -82,8 +83,18 @@ public sealed class WebApiOrganizationService : IOrganizationService
     public async Task UpdateAsync(Entity entity, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entity);
-        var payload = await BuildPayloadAsync(entity, cancellationToken);
-        await _client.UpdateAsync(entity.LogicalName, entity.Id, payload, cancellationToken);
+        var plan = await BuildWritePlanAsync(entity, cancellationToken);
+        if (plan.Payload.Count > 0 || plan.LookupsToClear.Count == 0)
+        {
+            await _client.UpdateAsync(entity.LogicalName, entity.Id, plan.Payload, cancellationToken);
+        }
+
+        // A lookup set to null is cleared by removing its reference. The Web API has no
+        // writable "attr": null property for lookups.
+        foreach (var lookup in plan.LookupsToClear)
+        {
+            await ClearLookupAsync(entity.LogicalName, entity.Id, lookup, cancellationToken);
+        }
     }
 
     public void Delete(string entityName, Guid id) => DeleteAsync(entityName, id).GetAwaiter().GetResult();
@@ -120,12 +131,13 @@ public sealed class WebApiOrganizationService : IOrganizationService
         }
 
         var info = await _client.GetEntitySetInfoAsync(entityName, cancellationToken);
-        var records = await _client.RetrieveMultipleAsync(entityName, fetchXml, cancellationToken);
-        var linkAliases = GetLinkAliases(fetchXml);
-        var entities = new List<Entity>(records.Count);
-        foreach (var record in records)
+        // PageInfo (or page/count in raw FetchXML) asks CRM for one page; otherwise every page is read.
+        var page = await _client.RetrieveMultiplePageAsync(entityName, fetchXml, cancellationToken);
+        var aliases = FetchAliases.Read(fetchXml);
+        var entities = new List<Entity>(page.Records.Count);
+        foreach (var record in page.Records)
         {
-            entities.Add(await ToEntityAsync(entityName, info, record, cancellationToken, linkAliases));
+            entities.Add(await ToEntityAsync(entityName, info, record, cancellationToken, aliases));
         }
 
         var emptyColumnSet = IsEmptyColumnSet(query);
@@ -138,22 +150,12 @@ public sealed class WebApiOrganizationService : IOrganizationService
             }
         }
 
-        if (query is QueryExpression { PageInfo: { } paging })
-        {
-            var pageSize = paging.Count > 0 ? paging.Count : entities.Count;
-            if (pageSize > 0)
-            {
-                entities = entities
-                    .Skip((Math.Max(paging.PageNumber, 1) - 1) * pageSize)
-                    .Take(pageSize)
-                    .ToList();
-            }
-        }
-
         return new EntityCollection
         {
+            EntityName = entityName,
             Entities = entities,
-            MoreRecords = false,
+            MoreRecords = page.MoreRecords,
+            PagingCookie = page.PagingCookie,
             TotalRecordCount = entities.Count
         };
     }
@@ -277,25 +279,48 @@ public sealed class WebApiOrganizationService : IOrganizationService
             case ExecuteWorkflowRequest workflow:
             {
                 var workflowInfo = await _client.GetEntitySetInfoAsync("workflow", cancellationToken);
-                await _client.PostAsync(
+                var result = await _client.PostJsonAsync(
                     $"{_client.ApiPath}/{Uri.EscapeDataString(workflowInfo.EntitySetName)}({workflow.WorkflowId:D})/" +
                     "Microsoft.Dynamics.CRM.ExecuteWorkflow",
                     new Dictionary<string, object?> { ["EntityId"] = workflow.EntityId.ToString("D") },
                     cancellationToken);
-                return new ExecuteWorkflowResponse();
+                var response = new ExecuteWorkflowResponse();
+                if (result is { ValueKind: JsonValueKind.Object } body
+                    && body.TryGetProperty("Id", out var jobId)
+                    && Guid.TryParse(jobId.GetString(), out var asyncOperationId))
+                {
+                    response.Results["Id"] = asyncOperationId;
+                }
+
+                return response;
             }
 
             case CalculateRollupFieldRequest rollup:
             {
+                // CalculateRollupField is a Web API *function*: it is called with GET and returns
+                // the target record (crmbaseentity) carrying the recalculated column.
                 var targetInfo = await _client.GetEntitySetInfoAsync(rollup.Target.LogicalName, cancellationToken);
-                var targetUrl = $"{_client.OrganizationUri}{_client.ApiPath}/" +
-                                $"{Uri.EscapeDataString(targetInfo.EntitySetName)}({rollup.Target.Id:D})";
+                var target = $"{targetInfo.EntitySetName}({rollup.Target.Id:D})";
                 var path = $"{_client.ApiPath}/CalculateRollupField(Target=@target,FieldName=@field)" +
-                           $"?@target={Uri.EscapeDataString("{'@odata.id':'" + targetUrl + "'}")}" +
-                           $"&@field={Uri.EscapeDataString("'" + rollup.FieldName + "'")}";
-                var result = await _client.PostJsonAsync(path, new Dictionary<string, object?>(), cancellationToken);
+                           $"?@target={Uri.EscapeDataString("{'@odata.id':'" + target + "'}")}" +
+                           $"&@field={Uri.EscapeDataString("'" + rollup.FieldName.Replace("'", "''", StringComparison.Ordinal) + "'")}";
+                using var document = await _client.GetJsonAsync(path, cancellationToken);
+                var entity = await ToEntityAsync(rollup.Target.LogicalName, targetInfo, document.RootElement, cancellationToken);
+                if (entity.Id == Guid.Empty)
+                {
+                    entity.Id = rollup.Target.Id;
+                }
+
                 var response = new CalculateRollupFieldResponse();
-                response.Results["CalculateRollupField"] = ReadRollupValue(result);
+                response.Results["Entity"] = entity;
+                response.Results["CalculateRollupField"] = entity.Attributes.TryGetValue(rollup.FieldName, out var value)
+                    ? value switch
+                    {
+                        Money money => money.Value,
+                        int or long or decimal or double => value,
+                        _ => null
+                    }
+                    : null;
                 return response;
             }
 
@@ -307,7 +332,8 @@ public sealed class WebApiOrganizationService : IOrganizationService
                     attributes["statecode"] = setState.State.Value;
                 }
 
-                if (setState.Status is not null)
+                // Status -1 means "the default status for this state", as in the SDK: let CRM pick it.
+                if (setState.Status is not null && setState.Status.Value != -1)
                 {
                     attributes["statuscode"] = setState.Status.Value;
                 }
@@ -348,16 +374,30 @@ public sealed class WebApiOrganizationService : IOrganizationService
 
             case SetBusinessSystemUserRequest setBusiness:
             {
+                // The Web API action is bound to systemuser and takes entity-valued parameters:
+                // BusinessUnit (businessunit) and ReassignPrincipal (systemuser or team).
+                var principal = setBusiness.ReassignPrincipal;
+                if (string.IsNullOrWhiteSpace(principal?.LogicalName) || principal.Id == Guid.Empty)
+                {
+                    throw new ArgumentException(
+                        "SetBusinessSystemUserRequest.ReassignPrincipal must reference the systemuser or team that receives the user's records.");
+                }
+
+                var userInfo = await _client.GetEntitySetInfoAsync("systemuser", cancellationToken);
                 await _client.PostAsync(
-                    $"{_client.ApiPath}/SetBusinessSystemUser",
+                    $"{_client.ApiPath}/{Uri.EscapeDataString(userInfo.EntitySetName)}({setBusiness.UserId:D})/" +
+                    "Microsoft.Dynamics.CRM.SetBusinessSystemUser",
                     new Dictionary<string, object?>
                     {
-                        ["BusinessId"] = setBusiness.BusinessId.ToString("D"),
-                        ["UserId"] = setBusiness.UserId.ToString("D"),
+                        ["BusinessUnit"] = new Dictionary<string, object?>
+                        {
+                            ["@odata.type"] = "Microsoft.Dynamics.CRM.businessunit",
+                            ["businessunitid"] = setBusiness.BusinessId.ToString("D")
+                        },
                         ["ReassignPrincipal"] = new Dictionary<string, object?>
                         {
-                            ["@odata.type"] = $"Microsoft.Dynamics.CRM.{setBusiness.ReassignPrincipal.LogicalName}",
-                            [$"{setBusiness.ReassignPrincipal.LogicalName}id"] = setBusiness.ReassignPrincipal.Id.ToString("D")
+                            ["@odata.type"] = $"Microsoft.Dynamics.CRM.{principal.LogicalName}",
+                            [$"{principal.LogicalName}id"] = principal.Id.ToString("D")
                         }
                     },
                     cancellationToken);
@@ -573,31 +613,6 @@ public sealed class WebApiOrganizationService : IOrganizationService
             }
         }
 
-        if (!columnSet.AllColumns && !hasLinkEntities)
-        {
-            // Drop the filter/order columns the caller did not ask for, so Attributes matches
-            // the requested ColumnSet like the legacy SDK. Link aliases are left untouched.
-            var requested = new HashSet<string>(requestedColumns, StringComparer.OrdinalIgnoreCase);
-            foreach (var entity in entities)
-            {
-                foreach (var attributeName in entity.Attributes.Keys.ToList())
-                {
-                    if (!requested.Contains(attributeName))
-                    {
-                        entity.Attributes.Remove(attributeName);
-                    }
-                }
-
-                foreach (var attributeName in entity.FormattedValues.Keys.ToList())
-                {
-                    if (!requested.Contains(attributeName))
-                    {
-                        entity.FormattedValues.Remove(attributeName);
-                    }
-                }
-            }
-        }
-
         if (orders is { Count: > 0 })
         {
             IOrderedEnumerable<Entity>? ordered = null;
@@ -619,6 +634,32 @@ public sealed class WebApiOrganizationService : IOrganizationService
         if (topCount > 0)
         {
             entities = entities.Take(topCount).ToList();
+        }
+
+        if (!columnSet.AllColumns && !hasLinkEntities)
+        {
+            // Drop the filter/order columns the caller did not ask for, so Attributes matches the
+            // requested ColumnSet like the legacy SDK. This runs after sorting, which needs them.
+            // Link aliases are left untouched.
+            var requested = new HashSet<string>(requestedColumns, StringComparer.OrdinalIgnoreCase);
+            foreach (var entity in entities)
+            {
+                foreach (var attributeName in entity.Attributes.Keys.ToList())
+                {
+                    if (!requested.Contains(attributeName))
+                    {
+                        entity.Attributes.Remove(attributeName);
+                    }
+                }
+
+                foreach (var attributeName in entity.FormattedValues.Keys.ToList())
+                {
+                    if (!requested.Contains(attributeName))
+                    {
+                        entity.FormattedValues.Remove(attributeName);
+                    }
+                }
+            }
         }
 
         return new EntityCollection
@@ -984,13 +1025,17 @@ public sealed class WebApiOrganizationService : IOrganizationService
         return select.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    private const string FormattedValueSuffix = "@OData.Community.Display.V1.FormattedValue";
+    private const string LookupLogicalNameSuffix = "@Microsoft.Dynamics.CRM.lookuplogicalname";
+
     private async Task<Entity> ToEntityAsync(
         string entityLogicalName,
         CrmEntitySetInfo info,
         JsonElement record,
         CancellationToken cancellationToken,
-        IReadOnlyDictionary<string, string>? linkAliases = null)
+        FetchAliases? aliases = null)
     {
+        aliases ??= FetchAliases.Empty;
         var attributeTypes = await _client.GetAttributeTypesAsync(entityLogicalName, cancellationToken);
         var entity = new Entity(entityLogicalName);
         if (record.TryGetProperty(info.PrimaryIdAttribute, out var idElement)
@@ -1002,85 +1047,74 @@ public sealed class WebApiOrganizationService : IOrganizationService
         var formattedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var property in record.EnumerateObject())
         {
-            const string formattedSuffix = "@OData.Community.Display.V1.FormattedValue";
-            if (property.Name.EndsWith(formattedSuffix, StringComparison.OrdinalIgnoreCase))
+            if (property.Name.EndsWith(FormattedValueSuffix, StringComparison.OrdinalIgnoreCase))
             {
-                var attributeName = NormalizeAttributeName(
-                    property.Name[..^formattedSuffix.Length]);
+                var attributeName = NormalizeAttributeName(DecodeColumnName(property.Name[..^FormattedValueSuffix.Length]));
                 formattedValues[attributeName] = property.Value.GetString() ?? "";
             }
         }
 
         foreach (var property in record.EnumerateObject())
         {
-            var name = property.Name;
-            if (name.StartsWith('@') || name.Contains('@'))
+            // Annotations are "<column>@<term>"; '@' never appears in a column name as sent
+            // (CRM encodes it as _x0040_), so test the raw name before decoding.
+            if (property.Name.Contains('@'))
             {
+                continue;
+            }
+
+            var name = DecodeColumnName(property.Name);
+
+            // An alias declared on an <attribute> (aggregates, or renamed columns): the SDK
+            // returns these as AliasedValue keyed by the alias.
+            if (aliases.Columns.TryGetValue(name, out var aliasedColumn))
+            {
+                entity.Attributes[name] = await ToAliasedValueAsync(
+                    aliasedColumn, record, property, formattedValues, cancellationToken);
                 continue;
             }
 
             var separator = name.IndexOf('.');
             if (separator > 0)
             {
+                // A link-entity column, "<link alias>.<attribute>".
                 var alias = name[..separator];
                 var linkedName = name[(separator + 1)..];
-                IReadOnlyDictionary<string, string>? linkedTypes = null;
-                if (linkAliases is not null && linkAliases.TryGetValue(alias, out var linkedEntityName))
-                {
-                    linkedTypes = await _client.GetAttributeTypesAsync(linkedEntityName, cancellationToken);
-                }
-
-                if (linkedName.StartsWith('_') && linkedName.EndsWith("_value", StringComparison.OrdinalIgnoreCase))
-                {
-                    var linkedAttribute = linkedName[1..^"_value".Length];
-                    if (Guid.TryParse(property.Value.GetString(), out var linkedId))
-                    {
-                        var lookupLogicalName = record.TryGetProperty(
-                                $"{alias}.{linkedAttribute}@Microsoft.Dynamics.CRM.lookuplogicalname", out var linkedLookupType)
-                            && linkedLookupType.ValueKind == JsonValueKind.String
-                                ? linkedLookupType.GetString() ?? string.Empty
-                                : string.Empty;
-                        var reference = new EntityReference(lookupLogicalName, linkedId);
-                        if (formattedValues.TryGetValue($"{alias}.{linkedAttribute}", out var linkedDisplayName))
-                        {
-                            reference.Name = linkedDisplayName;
-                        }
-
-                        entity.Attributes[name] = new AliasedValue(alias, linkedAttribute, reference);
-                    }
-
-                    continue;
-                }
-
+                aliases.Links.TryGetValue(alias, out var linkedEntityName);
+                var linkedTypes = linkedEntityName is null
+                    ? null
+                    : await _client.GetAttributeTypesAsync(linkedEntityName, cancellationToken);
+                var linkedAttribute = StripLookupValueWrapper(linkedName);
                 string? linkedAttributeType = null;
-                if (linkedTypes is not null && linkedTypes.TryGetValue(linkedName, out var resolvedLinkedType))
+                linkedTypes?.TryGetValue(linkedAttribute, out linkedAttributeType);
+                var key = $"{alias}.{linkedAttribute}";
+
+                object? linkedValue;
+                if (linkedAttribute != linkedName || IsLookupType(linkedAttributeType))
                 {
-                    linkedAttributeType = resolvedLinkedType;
+                    linkedValue = await ReadReferenceAsync(
+                        linkedEntityName, linkedAttribute, record, property, key, formattedValues, cancellationToken);
+                    if (linkedValue is null)
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    linkedValue = ConvertValue(property.Value, linkedAttributeType);
                 }
 
-                entity.Attributes[name] = new AliasedValue(
-                    alias,
-                    linkedName,
-                    ConvertValue(property.Value, linkedAttributeType));
+                entity.Attributes[key] = new AliasedValue(linkedEntityName ?? alias, linkedAttribute, linkedValue);
                 continue;
             }
 
             if (name.StartsWith('_') && name.EndsWith("_value", StringComparison.OrdinalIgnoreCase))
             {
-                var attributeName = name[1..^"_value".Length];
-                if (Guid.TryParse(property.Value.GetString(), out var referenceId))
+                var attributeName = StripLookupValueWrapper(name);
+                var reference = await ReadReferenceAsync(
+                    entityLogicalName, attributeName, record, property, attributeName, formattedValues, cancellationToken);
+                if (reference is not null)
                 {
-                    var lookupLogicalName = record.TryGetProperty(
-                            $"{name}@Microsoft.Dynamics.CRM.lookuplogicalname", out var lookupType)
-                        && lookupType.ValueKind == JsonValueKind.String
-                            ? lookupType.GetString() ?? string.Empty
-                            : string.Empty;
-                    var reference = new EntityReference(lookupLogicalName, referenceId);
-                    if (formattedValues.TryGetValue(attributeName, out var displayName))
-                    {
-                        reference.Name = displayName;
-                    }
-
                     entity.Attributes[attributeName] = reference;
                 }
 
@@ -1099,6 +1133,102 @@ public sealed class WebApiOrganizationService : IOrganizationService
         return entity;
     }
 
+    /// <summary>
+    /// A lookup column → EntityReference. The entity type comes from the lookuplogicalname
+    /// annotation; when CRM did not send it, from the lookup's metadata if it has exactly one
+    /// target. A polymorphic lookup without the annotation keeps an empty LogicalName.
+    /// </summary>
+    private async Task<EntityReference?> ReadReferenceAsync(
+        string? entityLogicalName,
+        string attributeName,
+        JsonElement record,
+        JsonProperty property,
+        string formattedKey,
+        IReadOnlyDictionary<string, string> formattedValues,
+        CancellationToken cancellationToken)
+    {
+        if (property.Value.ValueKind != JsonValueKind.String || !Guid.TryParse(property.Value.GetString(), out var referenceId))
+        {
+            return null;
+        }
+
+        var logicalName = record.TryGetProperty(property.Name + LookupLogicalNameSuffix, out var lookupType)
+                          && lookupType.ValueKind == JsonValueKind.String
+            ? lookupType.GetString() ?? string.Empty
+            : string.Empty;
+        if (logicalName.Length == 0 && entityLogicalName is not null)
+        {
+            var targets = await _client.GetLookupTargetsAsync(entityLogicalName, attributeName, cancellationToken);
+            if (targets.Count == 1)
+            {
+                logicalName = targets[0];
+            }
+        }
+
+        var reference = new EntityReference(logicalName, referenceId);
+        if (formattedValues.TryGetValue(formattedKey, out var displayName))
+        {
+            reference.Name = displayName;
+        }
+
+        return reference;
+    }
+
+    private async Task<AliasedValue> ToAliasedValueAsync(
+        AliasedColumn column,
+        JsonElement record,
+        JsonProperty property,
+        IReadOnlyDictionary<string, string> formattedValues,
+        CancellationToken cancellationToken)
+    {
+        var types = await _client.GetAttributeTypesAsync(column.EntityLogicalName, cancellationToken);
+        types.TryGetValue(column.AttributeLogicalName, out var attributeType);
+
+        object? value;
+        switch (column.Aggregate?.ToLowerInvariant())
+        {
+            case "count":
+            case "countcolumn":
+                value = ConvertValue(property.Value, "Integer");
+                break;
+            case "avg":
+                value = property.Value.ValueKind == JsonValueKind.Number
+                    ? attributeType == "Money" ? new Money(property.Value.GetDecimal()) : property.Value.GetDecimal()
+                    : ConvertValue(property.Value, null);
+                break;
+            default:
+                // A date grouping (groupby on a date with dategrouping="year" and so on) returns
+                // the number of the year, month, ... rather than a date.
+                value = column.DateGrouping
+                    ? ConvertValue(property.Value, null)
+                    : IsLookupType(attributeType)
+                        ? await ReadReferenceAsync(column.EntityLogicalName, column.AttributeLogicalName, record, property,
+                            DecodeColumnName(property.Name), formattedValues, cancellationToken)
+                        : ConvertValue(property.Value, attributeType);
+                break;
+        }
+
+        return new AliasedValue(column.EntityLogicalName, column.AttributeLogicalName, value);
+    }
+
+    private static bool IsLookupType(string? attributeType)
+        => attributeType is not null && LookupAttributeTypes.Contains(attributeType);
+
+    /// <summary>
+    /// CRM v8.x encodes '.' and '@' in FetchXML result column names as _x002e_ and _x0040_
+    /// (for link-entity columns). Only those two escapes are decoded: a general XML-name decode
+    /// would corrupt custom names that happen to contain "_x" followed by four hex digits.
+    /// </summary>
+    internal static string DecodeColumnName(string name)
+        => name.Contains("_x00", StringComparison.Ordinal)
+            ? name.Replace("_x002e_", ".", StringComparison.Ordinal).Replace("_x0040_", "@", StringComparison.Ordinal)
+            : name;
+
+    private static string StripLookupValueWrapper(string name)
+        => name.StartsWith('_') && name.EndsWith("_value", StringComparison.OrdinalIgnoreCase) && name.Length > "__value".Length
+            ? name[1..^"_value".Length]
+            : name;
+
     private static string NormalizeAttributeName(string name)
     {
         var separator = name.IndexOf('.');
@@ -1107,9 +1237,7 @@ public sealed class WebApiOrganizationService : IOrganizationService
             return name[..(separator + 1)] + NormalizeAttributeName(name[(separator + 1)..]);
         }
 
-        return name.StartsWith('_') && name.EndsWith("_value", StringComparison.OrdinalIgnoreCase)
-            ? name[1..^"_value".Length]
-            : name;
+        return StripLookupValueWrapper(name);
     }
 
     /// <summary>
@@ -1183,18 +1311,18 @@ public sealed class WebApiOrganizationService : IOrganizationService
                 return text;
             }
             case JsonValueKind.Number:
+                // Try* reads: an aggregate (sum) can exceed the column's own range, and a
+                // number that does not fit the declared type must not throw mid-mapping.
                 return attributeType switch
                 {
                     "Money" => new Money(value.GetDecimal()),
                     "Decimal" => value.GetDecimal(),
                     "Double" => value.GetDouble(),
-                    "BigInt" => value.GetInt64(),
-                    "Integer" => value.GetInt32(),
-                    "Picklist" or "State" or "Status" or "MultiSelectPicklist" => new OptionSetValue(value.GetInt32()),
-                    _ => value.TryGetInt32(out var intValue) ? intValue
-                        : value.TryGetInt64(out var longValue) ? longValue
-                        : value.TryGetDecimal(out var decimalValue) ? decimalValue
-                        : value.GetDouble()
+                    "BigInt" => value.TryGetInt64(out var bigValue) ? bigValue : ReadNumber(value),
+                    "Picklist" or "State" or "Status" or "MultiSelectPicklist" when value.TryGetInt32(out var optionValue)
+                        => new OptionSetValue(optionValue),
+                    // "Integer" and untyped numbers: int when it fits, like the SDK.
+                    _ => ReadNumber(value)
                 };
             default:
                 return value.GetRawText();
@@ -1202,14 +1330,43 @@ public sealed class WebApiOrganizationService : IOrganizationService
     }
 
     /// <summary>
+    /// The narrowest CLR number that holds a JSON number: int, then long, decimal, double.
+    /// Each branch returns its own boxed value; a single conditional expression would give
+    /// every branch the common type (decimal) and box an int as a decimal.
+    /// </summary>
+    private static object ReadNumber(JsonElement value)
+    {
+        if (value.TryGetInt32(out var int32Value))
+        {
+            return int32Value;
+        }
+
+        if (value.TryGetInt64(out var int64Value))
+        {
+            return int64Value;
+        }
+
+        if (value.TryGetDecimal(out var decimalValue))
+        {
+            return decimalValue;
+        }
+
+        return value.GetDouble();
+    }
+
+    /// <summary>
     /// Entity attributes → Web API JSON body. EntityReference becomes an
     /// <c>navigation@odata.bind</c>, OptionSetValue an int, Money a decimal, and DateTime is
     /// formatted for the attribute's EDM type (Edm.Date or Edm.DateTimeOffset).
     /// </summary>
-    private async Task<IReadOnlyDictionary<string, object?>> BuildPayloadAsync(Entity entity, CancellationToken cancellationToken)
+    private sealed record WritePlan(IReadOnlyDictionary<string, object?> Payload, IReadOnlyList<string> LookupsToClear);
+
+    private async Task<WritePlan> BuildWritePlanAsync(Entity entity, CancellationToken cancellationToken)
     {
         var info = await _client.GetEntitySetInfoAsync(entity.LogicalName, cancellationToken);
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var lookupsToClear = new List<string>();
+        IReadOnlyDictionary<string, string>? attributeTypes = null;
         foreach (var attribute in entity.Attributes)
         {
             // A retrieved entity carries its primary key in Attributes; the Web API rejects
@@ -1221,8 +1378,43 @@ public sealed class WebApiOrganizationService : IOrganizationService
 
             switch (attribute.Value)
             {
+                case null:
+                {
+                    // A lookup has no writable "attr" property in the Web API; clearing it means
+                    // removing the reference (see ClearLookupAsync). Other columns take null as-is.
+                    attributeTypes ??= await _client.GetAttributeTypesAsync(entity.LogicalName, cancellationToken);
+                    if (attributeTypes.TryGetValue(attribute.Key, out var attributeType) && IsLookupType(attributeType))
+                    {
+                        lookupsToClear.Add(attribute.Key);
+                    }
+                    else
+                    {
+                        payload[attribute.Key] = null;
+                    }
+
+                    break;
+                }
+
+                case EntityCollection:
+                    throw new NotSupportedException(
+                        $"'{entity.LogicalName}.{attribute.Key}' holds an EntityCollection (an activity party list such as " +
+                        "to, from, cc or requiredattendees). Writing activity parties is not supported by the Web API " +
+                        "organization service yet.");
+
+                case AliasedValue:
+                    throw new InvalidOperationException(
+                        $"'{entity.LogicalName}.{attribute.Key}' holds an AliasedValue, which is a query result. " +
+                        "Remove it from the entity before Create or Update, as the Microsoft SDK requires.");
+
                 case EntityReference reference:
                 {
+                    if (string.IsNullOrWhiteSpace(reference.LogicalName))
+                    {
+                        throw new InvalidOperationException(
+                            $"The EntityReference in '{entity.LogicalName}.{attribute.Key}' has no LogicalName. " +
+                            "Set it to the referenced entity's logical name (for example \"account\") before writing.");
+                    }
+
                     var target = await _client.GetEntitySetInfoAsync(reference.LogicalName, cancellationToken);
                     var navigationProperty = await _client.GetNavigationPropertyNameAsync(
                         entity.LogicalName,
@@ -1248,7 +1440,48 @@ public sealed class WebApiOrganizationService : IOrganizationService
             }
         }
 
-        return payload;
+        return new WritePlan(payload, lookupsToClear);
+    }
+
+    /// <summary>
+    /// Clears one lookup on an existing record with <c>DELETE {set}({id})/{nav}/$ref</c>, the
+    /// documented way to remove a single-valued reference. The current value is read first: it
+    /// tells which navigation property to use for polymorphic lookups (customer, owner,
+    /// regarding), and an already-empty lookup needs no request.
+    /// </summary>
+    private async Task ClearLookupAsync(string entityName, Guid id, string attributeName, CancellationToken cancellationToken)
+    {
+        var info = await _client.GetEntitySetInfoAsync(entityName, cancellationToken);
+        var recordPath = $"{_client.ApiPath}/{Uri.EscapeDataString(info.EntitySetName)}({id:D})";
+        var valueProperty = $"_{attributeName}_value";
+        string? target;
+        using (var document = await _client.GetJsonAsync(
+                   $"{recordPath}?$select={Uri.EscapeDataString(valueProperty)}", cancellationToken))
+        {
+            if (!document.RootElement.TryGetProperty(valueProperty, out var current)
+                || current.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            target = document.RootElement.TryGetProperty(valueProperty + LookupLogicalNameSuffix, out var type)
+                     && type.ValueKind == JsonValueKind.String
+                ? type.GetString()
+                : null;
+        }
+
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            var targets = await _client.GetLookupTargetsAsync(entityName, attributeName, cancellationToken);
+            target = targets.Count == 1
+                ? targets[0]
+                : throw new NotSupportedException(
+                    $"Cannot clear '{entityName}.{attributeName}': CRM did not report which entity type it points to " +
+                    "and the lookup can point to more than one type.");
+        }
+
+        var navigationProperty = await _client.GetNavigationPropertyNameAsync(entityName, attributeName, target, cancellationToken);
+        await _client.DeletePathAsync($"{recordPath}/{Uri.EscapeDataString(navigationProperty)}/$ref", cancellationToken);
     }
 
     private async Task<object?> FormatDateAsync(
@@ -1271,33 +1504,67 @@ public sealed class WebApiOrganizationService : IOrganizationService
         return utc.ToString("yyyy-MM-ddTHH:mm:ss'Z'", CultureInfo.InvariantCulture);
     }
 
-    private static IReadOnlyDictionary<string, string> GetLinkAliases(string fetchXml)
-    {
-        var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            var root = XDocument.Parse(fetchXml).Root;
-            if (root is null)
-            {
-                return aliases;
-            }
+    /// <summary>A column renamed with &lt;attribute alias="..."&gt;, possibly an aggregate.</summary>
+    internal sealed record AliasedColumn(
+        string EntityLogicalName,
+        string AttributeLogicalName,
+        string? Aggregate,
+        bool DateGrouping);
 
-            foreach (var link in root.Descendants("link-entity"))
+    /// <summary>The aliases a FetchXML query declares: link-entity aliases and aliased columns.</summary>
+    internal sealed class FetchAliases
+    {
+        public static FetchAliases Empty { get; } = new();
+
+        /// <summary>Link-entity alias → linked entity logical name.</summary>
+        public Dictionary<string, string> Links { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Column alias → the entity and attribute it reads.</summary>
+        public Dictionary<string, AliasedColumn> Columns { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public static FetchAliases Read(string fetchXml)
+        {
+            var aliases = new FetchAliases();
+            try
             {
-                var alias = (string?)link.Attribute("alias");
-                var name = (string?)link.Attribute("name");
-                if (!string.IsNullOrWhiteSpace(alias) && !string.IsNullOrWhiteSpace(name))
+                var root = XDocument.Parse(fetchXml).Root;
+                if (root is null)
                 {
-                    aliases[alias] = name;
+                    return aliases;
+                }
+
+                foreach (var link in root.Descendants("link-entity"))
+                {
+                    var alias = (string?)link.Attribute("alias");
+                    var name = (string?)link.Attribute("name");
+                    if (!string.IsNullOrWhiteSpace(alias) && !string.IsNullOrWhiteSpace(name))
+                    {
+                        aliases.Links[alias] = name;
+                    }
+                }
+
+                foreach (var attribute in root.Descendants("attribute"))
+                {
+                    var alias = (string?)attribute.Attribute("alias");
+                    var name = (string?)attribute.Attribute("name");
+                    var owner = (string?)attribute.Parent?.Attribute("name");
+                    if (!string.IsNullOrWhiteSpace(alias) && !string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(owner))
+                    {
+                        aliases.Columns[alias] = new AliasedColumn(
+                            owner,
+                            name,
+                            (string?)attribute.Attribute("aggregate"),
+                            attribute.Attribute("dategrouping") is not null);
+                    }
                 }
             }
-        }
-        catch (System.Xml.XmlException)
-        {
-            // Malformed fetch XML is reported by the CRM call itself.
-        }
+            catch (System.Xml.XmlException)
+            {
+                // Malformed fetch XML is reported by the CRM call itself.
+            }
 
-        return aliases;
+            return aliases;
+        }
     }
 
     private static string GetFetchRootEntity(string fetchXml)
@@ -1337,10 +1604,11 @@ public sealed class WebApiOrganizationService : IOrganizationService
                     });
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 // The SDK never throws for a per-request fault: it records it and either
                 // stops (ContinueOnError = false) or keeps going (ContinueOnError = true).
+                // The caller cancelling is not a per-request fault, so it propagates.
                 response.Responses.Add(new ExecuteMultipleResponseItem
                 {
                     RequestIndex = index,
@@ -1373,32 +1641,6 @@ public sealed class WebApiOrganizationService : IOrganizationService
             $"Microsoft.Dynamics.CRM.{actionName}",
             new Dictionary<string, object?> { ["Members"] = members },
             cancellationToken);
-    }
-
-    private static decimal ReadRollupValue(JsonElement? result)
-    {
-        if (result is not { } element)
-        {
-            return 0m;
-        }
-
-        if (element.ValueKind == JsonValueKind.Number)
-        {
-            return element.GetDecimal();
-        }
-
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var name in new[] { "value", "CalculateRollupField" })
-            {
-                if (element.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.Number)
-                {
-                    return property.GetDecimal();
-                }
-            }
-        }
-
-        return 0m;
     }
 
 }

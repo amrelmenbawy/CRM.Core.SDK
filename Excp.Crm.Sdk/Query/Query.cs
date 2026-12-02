@@ -44,7 +44,11 @@ public sealed class QueryExpression : QueryBase
 
     public List<OrderExpression> Orders { get; } = new();
 
-    public PagingInfo? PageInfo { get; set; }
+    /// <summary>
+    /// Like the SDK, never null by default, so <c>query.PageInfo.Count = 5000</c> works. A
+    /// <see cref="PagingInfo.Count"/> of 0 means "no paging requested".
+    /// </summary>
+    public PagingInfo PageInfo { get; set; } = new();
 
     public bool Distinct { get; set; }
 
@@ -77,7 +81,16 @@ public sealed class QueryExpression : QueryBase
 /// <summary>Mirror of Microsoft.Xrm.Sdk.Query.QueryByAttribute.</summary>
 public sealed class QueryByAttribute : QueryBase
 {
+    public QueryByAttribute()
+    {
+    }
+
+    public QueryByAttribute(string entityName) => EntityName = entityName;
+
     public string EntityName { get; set; } = string.Empty;
+
+    /// <summary>Server-side paging, same rules as <see cref="QueryExpression.PageInfo"/>.</summary>
+    public PagingInfo PageInfo { get; set; } = new();
 
     public ColumnSet ColumnSet { get; set; } = new(false);
 
@@ -349,5 +362,16 @@ public enum ConditionOperator
     OlderThanXWeeks,
     OlderThanXYears,
     EqualUserTeams,
-    EqualUserOrUserTeams
+    EqualUserOrUserTeams,
+
+    // Appended after the original members so existing numeric values do not change.
+    EqualUserId,
+    NotEqualUserId,
+    EqualBusinessId,
+    NotEqualBusinessId,
+    EqualUserLanguage,
+    NotBetween,
+    LastXMonths,
+    NextXMonths,
+    OlderThanXMonths
 }

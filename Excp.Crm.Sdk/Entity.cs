@@ -41,6 +41,9 @@ public class Entity
 
     public T? GetAttributeValue<T>(string attributeName)
         => Attributes.TryGetValue(attributeName, out var value) && value is T typed ? typed : default;
+
+    /// <summary>A reference to this record, like the SDK's <c>Entity.ToEntityReference()</c>.</summary>
+    public EntityReference ToEntityReference() => new(LogicalName, Id);
 }
 
 /// <summary>Attribute bag that keeps CRM's case-insensitive logical-name semantics.</summary>
@@ -49,6 +52,9 @@ public sealed class AttributeCollection : Dictionary<string, object?>
     public AttributeCollection() : base(StringComparer.OrdinalIgnoreCase)
     {
     }
+
+    /// <summary>Same as the SDK's <c>Attributes.Contains("name")</c>, which legacy code uses widely.</summary>
+    public bool Contains(string attributeName) => ContainsKey(attributeName);
 }
 
 /// <summary>Formatted display values, mirroring the SDK's string-valued collection.</summary>
@@ -104,13 +110,30 @@ public sealed class Money
 
 public sealed class EntityCollection
 {
+    public EntityCollection()
+    {
+    }
+
+    public EntityCollection(IList<Entity> list) => Entities = new List<Entity>(list);
+
     public List<Entity> Entities { get; set; } = new();
 
+    /// <summary>Logical name of the entities in the collection (the query's root entity).</summary>
+    public string? EntityName { get; set; }
+
+    /// <summary>True when CRM has more rows after this page; pass <see cref="PagingCookie"/> back to read them.</summary>
     public bool MoreRecords { get; set; }
 
+    /// <summary>The paging cookie for the next page, as the SDK returns it (decoded &lt;cookie&gt; XML).</summary>
     public string? PagingCookie { get; set; }
 
     public int TotalRecordCount { get; set; }
+
+    public Entity this[int index]
+    {
+        get => Entities[index];
+        set => Entities[index] = value;
+    }
 }
 
 public sealed class Relationship
