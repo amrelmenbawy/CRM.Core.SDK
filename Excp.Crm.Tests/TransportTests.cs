@@ -154,7 +154,7 @@ public class TransportTests
     [Fact]
     public async Task Cancelling_while_reading_pages_stops_before_the_next_page()
     {
-        var (service, crm, _) = TestCrm.Create();
+        var (_, crm, client) = TestCrm.Create();
         using var cancellation = new CancellationTokenSource();
         crm.WithEntity("account", "accounts", "accountid", ("accountid", "Uniqueidentifier"), ("name", "String"))
             .On("GET", "accounts?fetchXml=", (_, _) =>
@@ -168,8 +168,9 @@ public class TransportTests
                     """);
             });
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.RetrieveMultipleAsync(new QueryExpression("account") { ColumnSet = new ColumnSet("name") }, cancellation.Token));
+        // The client's read-all helper loops over pages; cancellation must stop it.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.RetrieveMultipleAsync(
+            "account", "<fetch><entity name=\"account\"><attribute name=\"name\" /></entity></fetch>", cancellation.Token));
         Assert.Single(TestCrm.FetchRequests(crm));
     }
 }

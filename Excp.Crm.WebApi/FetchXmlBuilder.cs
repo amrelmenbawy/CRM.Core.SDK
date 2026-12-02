@@ -90,7 +90,17 @@ public static class FetchXmlBuilder
     /// </summary>
     private static void AddPaging(XElement fetch, PagingInfo? paging)
     {
-        if (paging is not { Count: > 0 })
+        if (paging is null)
+        {
+            return;
+        }
+
+        if (paging.ReturnTotalRecordCount)
+        {
+            fetch.Add(new XAttribute("returntotalrecordcount", "true"));
+        }
+
+        if (paging.Count <= 0)
         {
             return;
         }
@@ -164,7 +174,15 @@ public static class FetchXmlBuilder
                 return element.AddAttribute("operator", "not-null");
             case ConditionOperator.In:
             case ConditionOperator.NotIn:
-                element.AddAttribute("operator", condition.Operator == ConditionOperator.In ? "in" : "not-in");
+            case ConditionOperator.ContainValues:
+            case ConditionOperator.DoesNotContainValues:
+                element.AddAttribute("operator", condition.Operator switch
+                {
+                    ConditionOperator.In => "in",
+                    ConditionOperator.NotIn => "not-in",
+                    ConditionOperator.ContainValues => "contain-values",
+                    _ => "not-contain-values"
+                });
                 foreach (var item in condition.Values)
                 {
                     element.Add(new XElement("value", FormatValue(item)));
@@ -173,8 +191,17 @@ public static class FetchXmlBuilder
                 return element;
             case ConditionOperator.Between:
             case ConditionOperator.NotBetween:
-                element.AddAttribute("operator",
-                    condition.Operator == ConditionOperator.Between ? "between" : "not-between");
+            case ConditionOperator.InFiscalPeriodAndYear:
+            case ConditionOperator.InOrBeforeFiscalPeriodAndYear:
+            case ConditionOperator.InOrAfterFiscalPeriodAndYear:
+                element.AddAttribute("operator", condition.Operator switch
+                {
+                    ConditionOperator.Between => "between",
+                    ConditionOperator.NotBetween => "not-between",
+                    ConditionOperator.InFiscalPeriodAndYear => "in-fiscal-period-and-year",
+                    ConditionOperator.InOrBeforeFiscalPeriodAndYear => "in-or-before-fiscal-period-and-year",
+                    _ => "in-or-after-fiscal-period-and-year"
+                });
                 element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(0))));
                 element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(1))));
                 return element;
@@ -212,15 +239,22 @@ public static class FetchXmlBuilder
             case ConditionOperator.OlderThanXDays:
             case ConditionOperator.OlderThanXWeeks:
             case ConditionOperator.OlderThanXYears:
+            case ConditionOperator.LastXFiscalYears:
+            case ConditionOperator.LastXFiscalPeriods:
+            case ConditionOperator.NextXFiscalYears:
+            case ConditionOperator.NextXFiscalPeriods:
                 element.AddAttribute("operator", RelativeOperator(condition.Operator));
                 element.Add(new XAttribute("value", FormatValue(value)));
                 return element;
-            case ConditionOperator.Last7Days:
-            case ConditionOperator.Next7Days:
-                element.AddAttribute("operator",
-                    condition.Operator == ConditionOperator.Last7Days ? "last-x-days" : "next-x-days");
-                element.Add(new XAttribute("value", "7"));
-                return element;
+            case ConditionOperator.ChildOf:
+            case ConditionOperator.Mask:
+            case ConditionOperator.NotMask:
+            case ConditionOperator.MasksSelect:
+            case ConditionOperator.NotOn:
+            case ConditionOperator.EqualRoleBusinessId:
+                throw new NotSupportedException(
+                    $"Condition operator '{condition.Operator}' has no operator in Microsoft's FetchXML operator " +
+                    "reference, so the Web API layer cannot send it.");
             default:
                 element.AddAttribute("operator", SimpleOperator(condition.Operator));
                 if (condition.Operator is ConditionOperator.On or ConditionOperator.OnOrAfter or ConditionOperator.OnOrBefore
@@ -245,7 +279,12 @@ public static class FetchXmlBuilder
         ConditionOperator.EqualUserTeams or ConditionOperator.EqualUserOrUserTeams or
         ConditionOperator.EqualUserId or ConditionOperator.NotEqualUserId or
         ConditionOperator.EqualBusinessId or ConditionOperator.NotEqualBusinessId or
-        ConditionOperator.EqualUserLanguage;
+        ConditionOperator.EqualUserLanguage or
+        ConditionOperator.Last7Days or ConditionOperator.Next7Days or
+        ConditionOperator.ThisFiscalYear or ConditionOperator.ThisFiscalPeriod or
+        ConditionOperator.NextFiscalYear or ConditionOperator.NextFiscalPeriod or
+        ConditionOperator.LastFiscalYear or ConditionOperator.LastFiscalPeriod or
+        ConditionOperator.EqualUserOrUserHierarchy or ConditionOperator.EqualUserOrUserHierarchyAndTeams;
 
     /// <summary>Numbers unaliased link-entities the way the SDK names them: account1, contact2, ...</summary>
     private sealed class LinkCounter
@@ -335,6 +374,23 @@ public static class FetchXmlBuilder
         ConditionOperator.EqualBusinessId => "eq-businessid",
         ConditionOperator.NotEqualBusinessId => "ne-businessid",
         ConditionOperator.EqualUserLanguage => "eq-userlanguage",
+        ConditionOperator.Last7Days => "last-seven-days",
+        ConditionOperator.Next7Days => "next-seven-days",
+        ConditionOperator.ThisFiscalYear => "this-fiscal-year",
+        ConditionOperator.ThisFiscalPeriod => "this-fiscal-period",
+        ConditionOperator.NextFiscalYear => "next-fiscal-year",
+        ConditionOperator.NextFiscalPeriod => "next-fiscal-period",
+        ConditionOperator.LastFiscalYear => "last-fiscal-year",
+        ConditionOperator.LastFiscalPeriod => "last-fiscal-period",
+        ConditionOperator.InFiscalYear => "in-fiscal-year",
+        ConditionOperator.InFiscalPeriod => "in-fiscal-period",
+        ConditionOperator.EqualUserOrUserHierarchy => "eq-useroruserhierarchy",
+        ConditionOperator.EqualUserOrUserHierarchyAndTeams => "eq-useroruserhierarchyandteams",
+        ConditionOperator.Under => "under",
+        ConditionOperator.NotUnder => "not-under",
+        ConditionOperator.UnderOrEqual => "eq-or-under",
+        ConditionOperator.Above => "above",
+        ConditionOperator.AboveOrEqual => "eq-or-above",
         _ => throw new NotSupportedException(
             $"Condition operator '{conditionOperator}' has no FetchXML translation yet.")
     };
@@ -357,6 +413,10 @@ public static class FetchXmlBuilder
         ConditionOperator.OlderThanXDays => "olderthan-x-days",
         ConditionOperator.OlderThanXWeeks => "olderthan-x-weeks",
         ConditionOperator.OlderThanXYears => "olderthan-x-years",
+        ConditionOperator.LastXFiscalYears => "last-x-fiscal-years",
+        ConditionOperator.LastXFiscalPeriods => "last-x-fiscal-periods",
+        ConditionOperator.NextXFiscalYears => "next-x-fiscal-years",
+        ConditionOperator.NextXFiscalPeriods => "next-x-fiscal-periods",
         _ => throw new NotSupportedException(
             $"Relative condition operator '{conditionOperator}' has no FetchXML translation yet.")
     };

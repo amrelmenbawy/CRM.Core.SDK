@@ -83,7 +83,8 @@ public class WebApiOrganizationServiceTests
         Assert.Equal(new DateTime(2026, 11, 1, 8, 30, 0, DateTimeKind.Utc), entity["createdon"]);
 
         var fetch = Assert.Single(crm.Requests, request => request.Path.Contains("?fetchXml=", StringComparison.Ordinal));
-        Assert.StartsWith("api/data/v9.0/new_timeslots?fetchXml=<fetch mapping=\"logical\" page=\"1\">", fetch.Path);
+        // Unpaged query: one request without paging attributes; CRM returns its default page (SDK behaviour).
+        Assert.StartsWith("api/data/v9.0/new_timeslots?fetchXml=<fetch mapping=\"logical\">", fetch.Path);
         Assert.Contains("OData.Community.Display.V1.FormattedValue", fetch.Prefer);
     }
 

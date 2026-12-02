@@ -131,8 +131,9 @@ public sealed class WebApiOrganizationService : IOrganizationService
         }
 
         var info = await _client.GetEntitySetInfoAsync(entityName, cancellationToken);
-        // PageInfo (or page/count in raw FetchXML) asks CRM for one page; otherwise every page is read.
-        var page = await _client.RetrieveMultiplePageAsync(entityName, fetchXml, cancellationToken);
+        // One request, like the SDK: CRM returns one page (PageInfo, page/count in raw FetchXML,
+        // or its default of 5,000 rows) with MoreRecords and the paging cookie for the next page.
+        var page = await _client.FetchXmlPageAsync(entityName, fetchXml, cancellationToken);
         var aliases = FetchAliases.Read(fetchXml);
         var entities = new List<Entity>(page.Records.Count);
         foreach (var record in page.Records)
@@ -156,7 +157,8 @@ public sealed class WebApiOrganizationService : IOrganizationService
             Entities = entities,
             MoreRecords = page.MoreRecords,
             PagingCookie = page.PagingCookie,
-            TotalRecordCount = entities.Count
+            TotalRecordCount = page.TotalRecordCount,
+            TotalRecordCountLimitExceeded = page.TotalRecordCountLimitExceeded
         };
     }
 
