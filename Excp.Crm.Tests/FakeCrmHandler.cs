@@ -51,8 +51,25 @@ internal sealed class FakeCrmHandler : HttpMessageHandler
 
     public static HttpResponseMessage NoContent() => new(HttpStatusCode.NoContent);
 
+    /// <summary>200 with an empty body, as some on-premises gateways answer reads they dislike.</summary>
+    public static HttpResponseMessage EmptyOk() => new(HttpStatusCode.OK) { Content = new StringContent(string.Empty) };
+
+    /// <summary>The Prefer header a request carried, or null.</summary>
+    public static string? PreferOf(HttpRequestMessage request)
+        => request.Headers.TryGetValues("Prefer", out var values) ? string.Join(",", values) : null;
+
+    /// <summary>
+    /// The @Microsoft.Dynamics.CRM.fetchxmlpagingcookie annotation CRM returns: a &lt;cookie&gt;
+    /// element whose pagingcookie attribute holds the real cookie URL-encoded twice.
+    /// </summary>
+    public static string PagingCookieAnnotation(string cookieXml, int nextPage)
+        => $"<cookie pagenumber=\"{nextPage}\" pagingcookie=\"{Uri.EscapeDataString(Uri.EscapeDataString(cookieXml))}\" istracking=\"False\" />";
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        // Behave like a real handler: a cancelled call never reaches CRM.
+        cancellationToken.ThrowIfCancellationRequested();
+
         // Read the length before the body: a streamed body only gets a length once buffered.
         var contentLength = request.Content?.Headers.ContentLength;
         var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);

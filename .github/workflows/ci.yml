@@ -1,0 +1,175 @@
+# Builds every project, runs the whole test suite on Linux and Windows,
+# and checks that the NuGet packages can be produced.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  # The repo has no .sln; the test project references both libraries,
+  # so restoring and building it builds the whole solution.
+  TEST_PROJECT: Excp.Crm.Tests/Excp.Crm.Tests.csproj
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux catches portability problems; Windows matches the IIS hosts
+        # that use Windows authentication against CRM.
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Show .NET info
+        run: dotnet --info
+
+      - name: Restore
+        run: dotnet restore ${{ env.TEST_PROJECT }}
+
+      - name: Build (warnings are errors)
+        run: >-
+          dotnet build ${{ env.TEST_PROJECT }}
+          --configuration Release
+          --no-restore
+          -p:TreatWarningsAsErrors=true
+
+      - name: Run all tests
+        run: >-
+          dotnet test ${{ env.TEST_PROJECT }}
+          --configuration Release
+          --no-build
+          --logger "trx;LogFileName=test-results.trx"
+          --collect "XPlat Code Coverage"
+          --results-directory TestResults
+
+      - name: Write test summary
+        if: always()
+        shell: python
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          import glob, os, sys
+          import xml.etree.ElementTree as ET
+
+          lines = [f"### Test results on {os.environ['TARGET_OS']}", ""]
+          exit_code = 0
+
+          trx_files = glob.glob("TestResults/**/*.trx", recursive=True)
+          if not trx_files:
+              lines.append("No test results were produced. Check the build and test steps above.")
+              exit_code = 1
+          else:
+              ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+              total = passed = failed = skipped = 0
+              failures = []
+              for path in trx_files:
+                  root = ET.parse(path).getroot()
+                  counters = root.find("t:ResultSummary/t:Counters", ns)
+                  total += int(counters.get("total", 0))
+                  passed += int(counters.get("passed", 0))
+                  failed += int(counters.get("failed", 0))
+                  skipped += int(counters.get("notExecuted", 0))
+                  for result in root.iterfind("t:Results/t:UnitTestResult", ns):
+                      if result.get("outcome") == "Failed":
+                          failures.append(result.get("testName"))
+              lines += [
+                  "| Total | Passed | Failed | Skipped |",
+                  "| ---: | ---: | ---: | ---: |",
+                  f"| {total} | {passed} | {failed} | {skipped} |",
+              ]
+              if failures:
+                  lines += ["", "**Failed tests**", ""] + [f"- `{name}`" for name in failures]
+              if total == 0:
+                  lines += ["", "No tests ran, so this build is not verified."]
+                  exit_code = 1
+
+          coverage_files = glob.glob("TestResults/**/coverage.cobertura.xml", recursive=True)
+          if coverage_files:
+              root = ET.parse(coverage_files[0]).getroot()
+              line_rate = float(root.get("line-rate", 0)) * 100
+              branch_rate = float(root.get("branch-rate", 0)) * 100
+              lines += [
+                  "",
+                  f"Line coverage **{line_rate:.1f}%**, branch coverage **{branch_rate:.1f}%** (unit tests against a fake CRM, not a live org).",
+                  "",
+                  "| Package | Line coverage |",
+                  "| --- | ---: |",
+              ]
+              for package in root.iterfind("packages/package"):
+                  lines.append(f"| {package.get('name')} | {float(package.get('line-rate', 0)) * 100:.1f}% |")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          sys.exit(exit_code)
+
+      - name: Upload test results and coverage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: TestResults
+          if-no-files-found: warn
+          retention-days: 14
+
+  pack:
+    name: Check NuGet packages build
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      # A CI-only prerelease version so these packages are never mistaken for a release.
+      - name: Pack Excp.Crm.Sdk
+        run: >-
+          dotnet pack Excp.Crm.Sdk/Excp.Crm.Sdk.csproj
+          --configuration Release
+          --output artifacts/packages
+          -p:PackageVersion=0.0.0-ci.${{ github.run_number }}
+
+      - name: Pack Excp.Crm.WebApi
+        run: >-
+          dotnet pack Excp.Crm.WebApi/Excp.Crm.WebApi.csproj
+          --configuration Release
+          --output artifacts/packages
+          -p:PackageVersion=0.0.0-ci.${{ github.run_number }}
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuget-packages
+          path: artifacts/packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 7

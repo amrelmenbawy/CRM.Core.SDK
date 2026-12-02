@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -21,11 +22,25 @@ public sealed class CrmWebApiClient : IDisposable
     private static readonly ConcurrentDictionary<string, IReadOnlyList<CrmOptionSetOption>> OptionSetCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, XDocument> MetadataDocumentCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> MetadataDocumentLocks = new(StringComparer.OrdinalIgnoreCase);
-    private static volatile bool AnnotationsUnsupported;
-    private static volatile bool FetchXmlViaBatch;
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<string>> LookupTargetsCache = new(StringComparer.OrdinalIgnoreCase);
+
+    // What each org's gateway accepts (annotation preference, direct FetchXML URLs) is learned
+    // at run time and kept per org URL, so one org's quirk never changes requests to another org.
+    private static readonly ConcurrentDictionary<string, OrgState> OrgStates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Formatted values, lookup entity types and FetchXML paging annotations.</summary>
+    internal const string AllAnnotationsPreference =
+        "odata.include-annotations=\"OData.Community.Display.V1.FormattedValue," +
+        "Microsoft.Dynamics.CRM.lookuplogicalname," +
+        "Microsoft.Dynamics.CRM.fetchxmlpagingcookie," +
+        "Microsoft.Dynamics.CRM.morerecords\"";
+
+    internal const string FormattedValuesPreference =
+        "odata.include-annotations=\"OData.Community.Display.V1.FormattedValue\"";
 
     private readonly HttpClient _http;
     private readonly Uri _organizationUri;
+    private readonly OrgState _state;
 
     /// <summary>Web API version segment, e.g. "v9.0" or "v8.2". Set per app from Crm:ApiVersion.</summary>
     private string ApiVersion => Version.Segment;
@@ -38,8 +53,11 @@ public sealed class CrmWebApiClient : IDisposable
 
     public bool UsesWindowsAuthentication { get; }
 
-    /// <summary>True when FetchXML reads are being tunnelled through $batch because direct fetchXml URLs return an empty response.</summary>
-    public bool FetchXmlUsesBatch => FetchXmlViaBatch;
+    /// <summary>True when this org's FetchXML reads are tunnelled through $batch because direct fetchXml URLs return an empty response.</summary>
+    public bool FetchXmlUsesBatch => _state.FetchXmlViaBatch;
+
+    /// <summary>The read annotations this org's gateway currently accepts (learned at run time).</summary>
+    internal AnnotationLevel ReadAnnotations => _state.Annotations;
 
     /// <summary>Absolute organization URL, e.g. "https://host/Org/", used to build OData reference URLs.</summary>
     public Uri OrganizationUri => _organizationUri;
@@ -69,6 +87,7 @@ public sealed class CrmWebApiClient : IDisposable
         }
 
         _organizationUri = new Uri(crmUri.AbsoluteUri.TrimEnd('/') + "/");
+        _state = OrgStates.GetOrAdd(_organizationUri.AbsoluteUri, _ => new OrgState());
         Version = CrmApiVersion.Parse(options.ApiVersion);
         var serviceAccount = options.GetServiceAccountCredential();
         UsesWindowsAuthentication = options.UseWindowsAuthentication || serviceAccount is not null;
@@ -402,26 +421,13 @@ public sealed class CrmWebApiClient : IDisposable
         var entityType = document.Descendants().FirstOrDefault(element =>
             element.Name.LocalName == "EntityType" &&
             string.Equals((string?)element.Attribute("Name"), sourceEntityLogicalName, StringComparison.OrdinalIgnoreCase));
+        // OData v4 CSDL: a collection-valued navigation property is typed
+        // Type="Collection(mscrm.<target>)" and, for CRM relationships, named after the
+        // relationship's schema name. There is no Collection or Relationship attribute in v4.
         var navigationProperty = entityType?.Elements().FirstOrDefault(element =>
-        {
-            if (element.Name.LocalName != "NavigationProperty"
-                || !string.Equals((string?)element.Attribute("Collection"), "true", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            var targetType = (string?)element.Attribute("Type");
-            var targetMatches = targetType?.EndsWith("." + targetEntityLogicalName, StringComparison.OrdinalIgnoreCase) == true
-                || string.Equals(targetType, targetEntityLogicalName, StringComparison.OrdinalIgnoreCase);
-            if (!targetMatches)
-            {
-                return false;
-            }
-
-            var relationship = (string?)element.Attribute("Relationship");
-            return relationship?.EndsWith("." + relationshipSchemaName, StringComparison.OrdinalIgnoreCase) == true
-                || string.Equals((string?)element.Attribute("Name"), relationshipSchemaName, StringComparison.OrdinalIgnoreCase);
-        });
+            element.Name.LocalName == "NavigationProperty"
+            && string.Equals((string?)element.Attribute("Name"), relationshipSchemaName, StringComparison.OrdinalIgnoreCase)
+            && IsCollectionOf((string?)element.Attribute("Type"), targetEntityLogicalName));
         var propertyName = (string?)navigationProperty?.Attribute("Name");
         if (string.IsNullOrWhiteSpace(propertyName))
         {
@@ -431,6 +437,64 @@ public sealed class CrmWebApiClient : IDisposable
         }
 
         return NavigationPropertyCache.GetOrAdd(cacheKey, propertyName);
+    }
+
+    /// <summary>True for "Collection(mscrm.target)" or "Collection(Microsoft.Dynamics.CRM.target)".</summary>
+    internal static bool IsCollectionOf(string? edmType, string targetEntityLogicalName)
+    {
+        if (edmType is null
+            || !edmType.StartsWith("Collection(", StringComparison.Ordinal)
+            || !edmType.EndsWith(')'))
+        {
+            return false;
+        }
+
+        var elementType = edmType["Collection(".Length..^1];
+        return elementType.EndsWith("." + targetEntityLogicalName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The entity types a lookup can point to (LookupAttributeMetadata.Targets), cached per org.
+    /// Used when CRM did not return the lookuplogicalname annotation. Empty when unknown.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GetLookupTargetsAsync(
+        string entityLogicalName,
+        string attributeLogicalName,
+        CancellationToken cancellationToken)
+    {
+        var cacheKey = $"{_organizationUri.AbsoluteUri}|targets|{entityLogicalName}|{attributeLogicalName}";
+        if (LookupTargetsCache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached;
+        }
+
+        var targets = new List<string>();
+        try
+        {
+            using var document = await GetJsonAsync(
+                $"api/data/{ApiVersion}/EntityDefinitions(LogicalName='{Uri.EscapeDataString(entityLogicalName)}')" +
+                $"/Attributes(LogicalName='{Uri.EscapeDataString(attributeLogicalName)}')" +
+                "/Microsoft.Dynamics.CRM.LookupAttributeMetadata?$select=Targets",
+                cancellationToken);
+            if (document.RootElement.TryGetProperty("Targets", out var values) && values.ValueKind == JsonValueKind.Array)
+            {
+                targets.AddRange(values.EnumerateArray()
+                    .Where(value => value.ValueKind == JsonValueKind.String)
+                    .Select(value => value.GetString()!)
+                    .Where(value => !string.IsNullOrWhiteSpace(value)));
+            }
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest
+            or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
+        {
+            // Not a lookup, or the metadata endpoint is unavailable: the targets stay unknown.
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // Same: unknown targets.
+        }
+
+        return LookupTargetsCache.GetOrAdd(cacheKey, targets);
     }
 
     private async Task<CrmEntitySetInfo?> TryGetEntitySetInfoFromJsonAsync(
@@ -542,10 +606,14 @@ public sealed class CrmWebApiClient : IDisposable
 
             if (string.Equals(attributeType, "DateTime", StringComparison.OrdinalIgnoreCase))
             {
-                var format = await TryGetDateTimeFormatAsync(entityLogicalName, propertyName, cancellationToken);
-                return string.Equals(format, "DateOnly", StringComparison.OrdinalIgnoreCase)
-                    ? "Edm.Date"
-                    : "Edm.DateTimeOffset";
+                // Only the DateOnly *behavior* is exposed as Edm.Date. A User Local column is
+                // Edm.DateTimeOffset even when its *format* is "Date Only". The format is used
+                // only when the behavior is unavailable (CRM versions before behaviors existed).
+                var (format, behavior) = await TryGetDateTimeSettingsAsync(entityLogicalName, propertyName, cancellationToken);
+                var dateOnly = behavior is not null
+                    ? string.Equals(behavior, "DateOnly", StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(format, "DateOnly", StringComparison.OrdinalIgnoreCase);
+                return dateOnly ? "Edm.Date" : "Edm.DateTimeOffset";
             }
 
             return attributeType switch
@@ -574,26 +642,70 @@ public sealed class CrmWebApiClient : IDisposable
         }
     }
 
-    private async Task<string?> TryGetDateTimeFormatAsync(
+    private async Task<(string? Format, string? Behavior)> TryGetDateTimeSettingsAsync(
         string entityLogicalName,
         string attributeLogicalName,
         CancellationToken cancellationToken)
     {
+        var basePath =
+            $"api/data/{ApiVersion}/EntityDefinitions(LogicalName='{Uri.EscapeDataString(entityLogicalName)}')" +
+            $"/Attributes(LogicalName='{Uri.EscapeDataString(attributeLogicalName)}')" +
+            "/Microsoft.Dynamics.CRM.DateTimeAttributeMetadata";
         try
         {
-            using var document = await GetJsonAsync(
-                $"api/data/{ApiVersion}/EntityDefinitions(LogicalName='{Uri.EscapeDataString(entityLogicalName)}')" +
-                $"/Attributes(LogicalName='{Uri.EscapeDataString(attributeLogicalName)}')" +
-                "/Microsoft.Dynamics.CRM.DateTimeAttributeMetadata?$select=Format",
-                cancellationToken);
-            return document.RootElement.TryGetProperty("Format", out var formatProperty)
-                ? formatProperty.GetString()
+            using var document = await GetJsonAsync(basePath + "?$select=Format,DateTimeBehavior", cancellationToken);
+            return (ReadFormat(document.RootElement), ReadBehavior(document.RootElement));
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.BadRequest)
+        {
+            // Older versions without DateTimeBehavior reject the $select; ask for the format alone.
+            return (await TryReadFormatOnlyAsync(basePath, cancellationToken), null);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound
+            or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
+        {
+            return (null, null);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return (null, null);
+        }
+
+        static string? ReadFormat(JsonElement root)
+            => root.TryGetProperty("Format", out var format) && format.ValueKind == JsonValueKind.String
+                ? format.GetString()
+                : null;
+
+        // DateTimeBehavior is a complex value ({"Value":"DateOnly"}); accept a plain string too.
+        static string? ReadBehavior(JsonElement root)
+        {
+            if (!root.TryGetProperty("DateTimeBehavior", out var behavior))
+            {
+                return null;
+            }
+
+            return behavior.ValueKind switch
+            {
+                JsonValueKind.String => behavior.GetString(),
+                JsonValueKind.Object when behavior.TryGetProperty("Value", out var value)
+                                          && value.ValueKind == JsonValueKind.String => value.GetString(),
+                _ => null
+            };
+        }
+    }
+
+    private async Task<string?> TryReadFormatOnlyAsync(string basePath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var document = await GetJsonAsync(basePath + "?$select=Format", cancellationToken);
+            return document.RootElement.TryGetProperty("Format", out var format) && format.ValueKind == JsonValueKind.String
+                ? format.GetString()
                 : null;
         }
         catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest
             or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
         {
-            // The JSON metadata endpoint is unavailable for this entity/org; use $metadata instead.
             return null;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
@@ -742,20 +854,30 @@ public sealed class CrmWebApiClient : IDisposable
 
     public async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken cancellationToken)
     {
-        var includeAnnotations = !AnnotationsUnsupported;
-        var result = await ReadJsonAsync(relativePath, includeAnnotations, cancellationToken);
+        var level = _state.Annotations;
+        var result = await ReadJsonAsync(relativePath, level, cancellationToken);
         if (string.IsNullOrWhiteSpace(result.Content))
         {
-            // On-premises CRM can answer a FetchXML read with 200 + an empty body when
-            // the odata.include-annotations preference is present. Retry without it,
-            // then remember the result so later reads skip the extra round trip.
-            result = await ReadJsonAsync(relativePath, includeAnnotations: false, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(result.Content) && includeAnnotations)
+            // The first authenticated request in a process can come back as 200 with an empty
+            // body, so retry once as-is before blaming the annotation preference.
+            result = await ReadJsonAsync(relativePath, level, cancellationToken);
+        }
+
+        while (string.IsNullOrWhiteSpace(result.Content) && level != AnnotationLevel.None)
+        {
+            // Some on-premises gateways answer 200 + an empty body when the request carries an
+            // odata.include-annotations preference they dislike. Step down one level, and
+            // remember it for this org only so later reads skip the extra round trips.
+            level++;
+            result = await ReadJsonAsync(relativePath, level, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(result.Content))
             {
-                AnnotationsUnsupported = true;
-                Console.WriteLine(
-                    "[CRM] odata.include-annotations is not supported by this organization; " +
-                    "formatted values will be missing from CRM reads.");
+                _state.Lower(level);
+                Console.WriteLine(level == AnnotationLevel.FormattedValuesOnly
+                    ? $"[CRM] {_organizationUri.Host}: only formatted-value annotations are accepted; " +
+                      "lookup entity types come from metadata and FetchXML paging falls back to page numbers."
+                    : $"[CRM] {_organizationUri.Host}: odata.include-annotations is not accepted; " +
+                      "formatted values will be missing from CRM reads.");
             }
         }
 
@@ -789,20 +911,28 @@ public sealed class CrmWebApiClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// The Prefer header for reads. Annotations are listed by name: the "*" wildcard makes some
+    /// on-premises deployments return 200 with an empty body instead of the rows. Writes never
+    /// carry it (on-premises CRM v9 rejects writes with read preferences).
+    /// </summary>
+    internal static string? PreferenceFor(AnnotationLevel level) => level switch
+    {
+        AnnotationLevel.All => AllAnnotationsPreference,
+        AnnotationLevel.FormattedValuesOnly => FormattedValuesPreference,
+        _ => null
+    };
+
     private async Task<JsonReadResult> ReadJsonAsync(
         string relativePath,
-        bool includeAnnotations,
+        AnnotationLevel level,
         CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(_organizationUri, relativePath));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        if (includeAnnotations)
+        if (PreferenceFor(level) is { } preference)
         {
-            // Ask only for formatted values. The "*" wildcard makes some on-premises
-            // deployments return 200 with an empty body instead of the rows.
-            request.Headers.TryAddWithoutValidation(
-                "Prefer",
-                "odata.include-annotations=\"OData.Community.Display.V1.FormattedValue\"");
+            request.Headers.TryAddWithoutValidation("Prefer", preference);
         }
 
         using var response = await _http.SendAsync(request, cancellationToken);
@@ -835,7 +965,7 @@ public sealed class CrmWebApiClient : IDisposable
     /// </summary>
     private async Task<JsonDocument> GetFetchXmlJsonAsync(string relativePath, CancellationToken cancellationToken)
     {
-        if (!FetchXmlViaBatch)
+        if (!_state.FetchXmlViaBatch)
         {
             try
             {
@@ -848,11 +978,11 @@ public sealed class CrmWebApiClient : IDisposable
         }
 
         var document = await GetJsonViaBatchAsync(relativePath, cancellationToken);
-        if (!FetchXmlViaBatch)
+        if (!_state.FetchXmlViaBatch)
         {
-            FetchXmlViaBatch = true;
+            _state.FetchXmlViaBatch = true;
             Console.WriteLine(
-                "[CRM] Direct FetchXML queries return an empty response from this gateway; " +
+                $"[CRM] {_organizationUri.Host}: direct FetchXML queries return an empty response from this gateway; " +
                 "using $batch for FetchXML reads.");
         }
 
@@ -868,9 +998,7 @@ public sealed class CrmWebApiClient : IDisposable
             "Accept: application/json\r\n" +
             "OData-Version: 4.0\r\n" +
             "OData-MaxVersion: 4.0\r\n" +
-            (AnnotationsUnsupported
-                ? string.Empty
-                : "Prefer: odata.include-annotations=\"OData.Community.Display.V1.FormattedValue\"\r\n") +
+            (PreferenceFor(_state.Annotations) is { } preference ? $"Prefer: {preference}\r\n" : string.Empty) +
             "\r\n";
         var body =
             $"--{batchId}\r\n" +
@@ -1046,10 +1174,12 @@ public sealed class CrmWebApiClient : IDisposable
         {
             var fields = string.Join(", ", attributes.Keys);
             var references = DescribeReferenceBindings(attributes);
+            // Property names and redacted lookup bindings only: field values can hold personal
+            // data and exception messages end up in logs.
             throw new HttpRequestException(
                 $"CRM create for '{entityLogicalName}' failed. Url: {request.RequestUri}. Payload properties: {fields}. " +
                 (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. ") +
-                $"Request body: {DescribeRequestBody(attributes)} " + ex.Message,
+                ex.Message,
                 ex,
                 ex.StatusCode);
         }
@@ -1108,21 +1238,6 @@ public sealed class CrmWebApiClient : IDisposable
         }
     }
 
-    private static string DescribeRequestBody(IReadOnlyDictionary<string, object?> payload)
-    {
-        // The exact JSON the app sent, so a failed create can be replayed and bisected
-        // outside the app. Truncated to keep result rows readable.
-        try
-        {
-            var json = JsonSerializer.Serialize(payload);
-            return json.Length > 1500 ? json[..1500] + "…(truncated)" : json;
-        }
-        catch (Exception ex)
-        {
-            return $"<request body could not be serialized: {ex.Message}>";
-        }
-    }
-
     private static string DescribeReferenceBindings(IReadOnlyDictionary<string, object?> attributes)
     {
         // Show only the target set and a short ID prefix. Never include imported names,
@@ -1177,9 +1292,11 @@ public sealed class CrmWebApiClient : IDisposable
         catch (HttpRequestException ex)
         {
             var fields = string.Join(", ", attributes.Keys);
+            var references = DescribeReferenceBindings(attributes);
             throw new HttpRequestException(
                 $"CRM update for '{entityLogicalName}' failed. Url: {request.RequestUri}. Payload properties: {fields}. " +
-                $"Request body: {DescribeRequestBody(attributes)} " + ex.Message,
+                (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. ") +
+                ex.Message,
                 ex,
                 ex.StatusCode);
         }
@@ -1233,52 +1350,140 @@ public sealed class CrmWebApiClient : IDisposable
         await EnsureSuccessAsync(response, cancellationToken);
     }
 
+    /// <summary>CRM's default and maximum FetchXML page size.</summary>
+    internal const int DefaultPageSize = 5000;
+
+    /// <summary>
+    /// Reads every page of a FetchXML query. <paramref name="createFetchXml"/> receives the page
+    /// number and the previous page's paging cookie (null when CRM returned none, in which case
+    /// CRM pages by page number alone).
+    /// </summary>
     public async Task<IReadOnlyList<JsonElement>> FetchXmlAsync(
         string rootEntityLogicalName,
         Func<int, string?, string> createFetchXml,
         CancellationToken cancellationToken)
     {
-        var entitySet = await GetEntitySetInfoAsync(rootEntityLogicalName, cancellationToken);
         var results = new List<JsonElement>();
         string? pagingCookie = null;
 
         for (var page = 1; page <= 10000; page++)
         {
-            var fetchXml = createFetchXml(page, pagingCookie);
-            var relativePath = $"api/data/{ApiVersion}/{Uri.EscapeDataString(entitySet.EntitySetName)}?fetchXml={Uri.EscapeDataString(fetchXml)}";
-            using var document = await GetFetchXmlJsonAsync(relativePath, cancellationToken);
-            var root = document.RootElement;
-            if (root.TryGetProperty("value", out var values) && values.ValueKind == JsonValueKind.Array)
-            {
-                results.AddRange(values.EnumerateArray().Select(item => item.Clone()));
-            }
-
-            var moreRecords = root.TryGetProperty("@Microsoft.Dynamics.CRM.morerecords", out var more)
-                && more.ValueKind == JsonValueKind.True;
-            if (!moreRecords)
+            var result = await FetchXmlPageAsync(rootEntityLogicalName, createFetchXml(page, pagingCookie), cancellationToken);
+            results.AddRange(result.Records);
+            if (!result.MoreRecords || result.Records.Count == 0)
             {
                 return results;
             }
 
-            pagingCookie = root.TryGetProperty("@Microsoft.Dynamics.CRM.fetchxmlpagingcookie", out var cookie)
-                && cookie.ValueKind == JsonValueKind.String
-                    ? ExtractPagingCookie(cookie.GetString())
-                    : null;
+            pagingCookie = result.PagingCookie;
         }
 
         throw new InvalidOperationException("CRM returned more than 10,000 pages; narrow the report filters and retry.");
     }
 
-    public Task<IReadOnlyList<JsonElement>> RetrieveMultipleAsync(
+    /// <summary>
+    /// Sends one FetchXML request exactly as written and returns that page with CRM's
+    /// "more records" flag and paging cookie.
+    /// </summary>
+    public async Task<CrmFetchPage> FetchXmlPageAsync(
         string rootEntityLogicalName,
         string fetchXml,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken)
+    {
+        var entitySet = await GetEntitySetInfoAsync(rootEntityLogicalName, cancellationToken);
+        var relativePath = $"api/data/{ApiVersion}/{Uri.EscapeDataString(entitySet.EntitySetName)}?fetchXml={Uri.EscapeDataString(fetchXml)}";
+        using var document = await GetFetchXmlJsonAsync(relativePath, cancellationToken);
+        return ReadFetchPage(document.RootElement, ReadPagingShape(fetchXml));
+    }
+
+    /// <summary>
+    /// SDK semantics for raw FetchXML: when the caller set <c>page</c>, <c>count</c> or
+    /// <c>paging-cookie</c>, exactly that page is returned with <see cref="CrmFetchPage.MoreRecords"/>
+    /// and the paging cookie. Otherwise every page is read (this layer's documented default).
+    /// </summary>
+    public async Task<CrmFetchPage> RetrieveMultiplePageAsync(
+        string rootEntityLogicalName,
+        string fetchXml,
+        CancellationToken cancellationToken)
+    {
+        if (ReadPagingShape(fetchXml).CallerPaged)
+        {
+            return await FetchXmlPageAsync(rootEntityLogicalName, fetchXml, cancellationToken);
+        }
+
         // The raw-fetch overload must advance the paging cookie itself; resubmitting the
         // same fetchXml would return page 1 forever for result sets larger than one page.
-        FetchXmlAsync(
+        var records = await FetchXmlAsync(
             rootEntityLogicalName,
             (page, pagingCookie) => ApplyPaging(fetchXml, page, pagingCookie),
             cancellationToken);
+        return new CrmFetchPage(records, false, null);
+    }
+
+    /// <summary>Kept for existing callers: same rules as <see cref="RetrieveMultiplePageAsync"/>, rows only.</summary>
+    public async Task<IReadOnlyList<JsonElement>> RetrieveMultipleAsync(
+        string rootEntityLogicalName,
+        string fetchXml,
+        CancellationToken cancellationToken)
+        => (await RetrieveMultiplePageAsync(rootEntityLogicalName, fetchXml, cancellationToken)).Records;
+
+    private static CrmFetchPage ReadFetchPage(JsonElement root, PagingShape shape)
+    {
+        var records = root.TryGetProperty("value", out var values) && values.ValueKind == JsonValueKind.Array
+            ? values.EnumerateArray().Select(item => item.Clone()).ToList()
+            : new List<JsonElement>();
+
+        var pagingCookie = root.TryGetProperty("@Microsoft.Dynamics.CRM.fetchxmlpagingcookie", out var cookie)
+                           && cookie.ValueKind == JsonValueKind.String
+            ? ExtractPagingCookie(cookie.GetString())
+            : null;
+
+        bool moreRecords;
+        if (root.TryGetProperty("@Microsoft.Dynamics.CRM.morerecords", out var more)
+            && more.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            moreRecords = more.ValueKind == JsonValueKind.True;
+        }
+        else
+        {
+            // No morerecords annotation (older versions, or a gateway that only accepts some
+            // annotations). A full page may be followed by more rows, so report "more" rather
+            // than silently truncating; the next request then comes back short or empty.
+            // Top and aggregate queries never page.
+            moreRecords = !shape.Unpaged && records.Count > 0 && records.Count >= shape.PageSize;
+        }
+
+        return new CrmFetchPage(records, moreRecords, pagingCookie);
+    }
+
+    private readonly record struct PagingShape(bool CallerPaged, bool Unpaged, int PageSize);
+
+    private static PagingShape ReadPagingShape(string fetchXml)
+    {
+        try
+        {
+            var root = XDocument.Parse(fetchXml).Root;
+            if (root is null || root.Name.LocalName != "fetch")
+            {
+                return new PagingShape(false, false, DefaultPageSize);
+            }
+
+            var callerPaged = root.Attribute("page") is not null
+                              || root.Attribute("count") is not null
+                              || root.Attribute("paging-cookie") is not null;
+            var unpaged = root.Attribute("top") is not null
+                          || string.Equals((string?)root.Attribute("aggregate"), "true", StringComparison.OrdinalIgnoreCase);
+            var pageSize = int.TryParse((string?)root.Attribute("count"), NumberStyles.None, CultureInfo.InvariantCulture, out var count)
+                           && count > 0
+                ? count
+                : DefaultPageSize;
+            return new PagingShape(callerPaged, unpaged, pageSize);
+        }
+        catch (System.Xml.XmlException)
+        {
+            return new PagingShape(false, false, DefaultPageSize);
+        }
+    }
 
     private static string ApplyPaging(string fetchXml, int page, string? pagingCookie)
     {
@@ -1412,6 +1617,52 @@ public sealed class CrmWebApiClient : IDisposable
 }
 
 public sealed record CrmEntitySetInfo(string EntitySetName, string PrimaryIdAttribute);
+
+/// <summary>One page of FetchXML results with CRM's paging state, as the SDK's EntityCollection reports it.</summary>
+public sealed record CrmFetchPage(IReadOnlyList<JsonElement> Records, bool MoreRecords, string? PagingCookie);
+
+/// <summary>Which read annotations an org's gateway accepts; lower levels are fallbacks.</summary>
+internal enum AnnotationLevel
+{
+    /// <summary>Formatted values, lookup entity types and FetchXML paging annotations.</summary>
+    All = 0,
+
+    /// <summary>Formatted values only.</summary>
+    FormattedValuesOnly = 1,
+
+    /// <summary>No Prefer header.</summary>
+    None = 2
+}
+
+/// <summary>What one org's gateway was found to accept. Shared by every client of that org URL.</summary>
+internal sealed class OrgState
+{
+    private int _annotations;
+    private volatile bool _fetchXmlViaBatch;
+
+    public AnnotationLevel Annotations => (AnnotationLevel)Volatile.Read(ref _annotations);
+
+    public bool FetchXmlViaBatch
+    {
+        get => _fetchXmlViaBatch;
+        set => _fetchXmlViaBatch = value;
+    }
+
+    /// <summary>Moves to a lower annotation level; never back up within the process.</summary>
+    public void Lower(AnnotationLevel level)
+    {
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _annotations);
+            if ((int)level <= current)
+            {
+                return;
+            }
+        }
+        while (Interlocked.CompareExchange(ref _annotations, (int)level, current) != current);
+    }
+}
 
 /// <summary>One option of a CRM picklist, with labels keyed by LCID (-1 = caller's language).</summary>
 public sealed record CrmOptionSetOption(int Value, IReadOnlyDictionary<int, string> Labels);
