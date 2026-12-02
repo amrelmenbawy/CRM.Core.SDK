@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Excp.Crm.WebApi: runs Excp.Crm.Sdk calls against the Dynamics CRM on-premises Web API
+    (v8.x / v9.x). Shared by every org's ISV app; holds no org-specific code.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Excp.Crm.WebApi</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- DI, options and configuration binding come from the ASP.NET Core shared framework. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Excp.Crm.Sdk\Excp.Crm.Sdk.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Excp.Crm.Tests" />
+  </ItemGroup>
+</Project>

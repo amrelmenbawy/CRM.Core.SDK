@@ -1,0 +1,349 @@
+using System.Globalization;
+using System.Xml.Linq;
+using Excp.Crm.Sdk;
+using Excp.Crm.Sdk.Query;
+
+namespace Excp.Crm.WebApi;
+
+/// <summary>
+/// Translates QueryExpression / QueryByAttribute objects into FetchXML, which the
+/// CRM Web API accepts through the fetchXml parameter. Anything the translator cannot express
+/// throws instead of silently returning wrong rows.
+/// </summary>
+public static class FetchXmlBuilder
+{
+    public static string Build(QueryExpression query)
+    {
+        var fetch = new XElement("fetch", new XAttribute("mapping", "logical"));
+        if (query.Distinct)
+        {
+            fetch.Add(new XAttribute("distinct", "true"));
+        }
+
+        if (query.TopCount > 0)
+        {
+            fetch.Add(new XAttribute("top", query.TopCount));
+        }
+        else if (query.PageInfo is { Count: > 0, PageNumber: > 0 } paging)
+        {
+            // The gateway slices pages in memory; cap the fetch at the last record of the
+            // requested page so a page-50 request does not download the whole table.
+            fetch.Add(new XAttribute("top", paging.PageNumber * paging.Count));
+        }
+
+        var entity = new XElement("entity", new XAttribute("name", query.EntityName));
+        AddColumns(entity, query.ColumnSet);
+        AddFilter(entity, query.Criteria);
+        var linkCounter = new LinkCounter();
+        foreach (var link in query.LinkEntities)
+        {
+            entity.Add(BuildLink(link, linkCounter));
+        }
+
+        foreach (var order in query.Orders)
+        {
+            var separator = order.AttributeName.LastIndexOf('.');
+            if (separator <= 0)
+            {
+                entity.Add(BuildOrder(order.AttributeName, order.OrderType));
+                continue;
+            }
+
+            // "alias.attribute": FetchXML sorts on a link-entity column with an <order> inside
+            // that link-entity (an alias attribute on <order> means an aggregate alias instead).
+            var alias = order.AttributeName[..separator];
+            var linkElement = entity.Descendants("link-entity")
+                .FirstOrDefault(link => string.Equals((string?)link.Attribute("alias"), alias, StringComparison.OrdinalIgnoreCase))
+                ?? throw new NotSupportedException(
+                    $"Order '{order.AttributeName}' refers to link-entity alias '{alias}', but the query has no link-entity with that alias.");
+            linkElement.Add(BuildOrder(order.AttributeName[(separator + 1)..], order.OrderType));
+        }
+
+        fetch.Add(entity);
+        return fetch.ToString(SaveOptions.DisableFormatting);
+    }
+
+    public static string Build(QueryByAttribute query)
+    {
+        var expression = new QueryExpression(query.EntityName)
+        {
+            ColumnSet = query.ColumnSet,
+            TopCount = query.TopCount
+        };
+        for (var index = 0; index < query.Attributes.Count; index++)
+        {
+            expression.Criteria.AddCondition(
+                new ConditionExpression(query.Attributes[index], ConditionOperator.Equal, query.Values[index]));
+        }
+
+        foreach (var order in query.Orders)
+        {
+            expression.Orders.Add(order);
+        }
+
+        return Build(expression);
+    }
+
+    private static void AddColumns(XElement parent, ColumnSet columnSet)
+    {
+        if (columnSet.AllColumns)
+        {
+            parent.Add(new XElement("all-attributes"));
+            return;
+        }
+
+        foreach (var column in columnSet.Columns)
+        {
+            if (!string.IsNullOrWhiteSpace(column))
+            {
+                parent.Add(new XElement("attribute", new XAttribute("name", column)));
+            }
+        }
+    }
+
+    private static void AddFilter(XElement parent, FilterExpression filter)
+    {
+        if (filter.Conditions.Count == 0 && filter.Filters.Count == 0)
+        {
+            return;
+        }
+
+        parent.Add(BuildFilter(filter));
+    }
+
+    private static XElement BuildFilter(FilterExpression filter)
+    {
+        var element = new XElement("filter",
+            new XAttribute("type", filter.FilterOperator == LogicalOperator.Or ? "or" : "and"));
+        foreach (var condition in filter.Conditions)
+        {
+            element.Add(BuildCondition(condition));
+        }
+
+        foreach (var child in filter.Filters)
+        {
+            element.Add(BuildFilter(child));
+        }
+
+        return element;
+    }
+
+    private static XElement BuildCondition(ConditionExpression condition)
+    {
+        var element = new XElement("condition", new XAttribute("attribute", condition.AttributeName));
+        var value = condition.Value;
+
+        switch (condition.Operator)
+        {
+            case ConditionOperator.Null:
+                return element.AddAttribute("operator", "null");
+            case ConditionOperator.NotNull:
+                return element.AddAttribute("operator", "not-null");
+            case ConditionOperator.Equal when value is null:
+                return element.AddAttribute("operator", "null");
+            case ConditionOperator.NotEqual when value is null:
+                return element.AddAttribute("operator", "not-null");
+            case ConditionOperator.In:
+            case ConditionOperator.NotIn:
+                element.AddAttribute("operator", condition.Operator == ConditionOperator.In ? "in" : "not-in");
+                foreach (var item in condition.Values)
+                {
+                    element.Add(new XElement("value", FormatValue(item)));
+                }
+
+                return element;
+            case ConditionOperator.Between:
+                element.AddAttribute("operator", "between");
+                element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(0))));
+                element.Add(new XElement("value", FormatValue(condition.Values.ElementAtOrDefault(1))));
+                return element;
+            case ConditionOperator.BeginsWith:
+            case ConditionOperator.DoesNotBeginWith:
+                element.AddAttribute("operator",
+                    condition.Operator == ConditionOperator.BeginsWith ? "like" : "not-like");
+                element.Add(new XAttribute("value", FormatValue(value) + "%"));
+                return element;
+            case ConditionOperator.EndsWith:
+            case ConditionOperator.DoesNotEndWith:
+                element.AddAttribute("operator",
+                    condition.Operator == ConditionOperator.EndsWith ? "like" : "not-like");
+                element.Add(new XAttribute("value", "%" + FormatValue(value)));
+                return element;
+            case ConditionOperator.Contains:
+            case ConditionOperator.DoesNotContain:
+                element.AddAttribute("operator",
+                    condition.Operator == ConditionOperator.Contains ? "like" : "not-like");
+                element.Add(new XAttribute("value", "%" + FormatValue(value) + "%"));
+                return element;
+            case ConditionOperator.LastXHours:
+            case ConditionOperator.NextXHours:
+            case ConditionOperator.LastXDays:
+            case ConditionOperator.NextXDays:
+            case ConditionOperator.LastXWeeks:
+            case ConditionOperator.NextXWeeks:
+            case ConditionOperator.LastXYears:
+            case ConditionOperator.NextXYears:
+            case ConditionOperator.OlderThanXMinutes:
+            case ConditionOperator.OlderThanXHours:
+            case ConditionOperator.OlderThanXDays:
+            case ConditionOperator.OlderThanXWeeks:
+            case ConditionOperator.OlderThanXYears:
+                element.AddAttribute("operator", RelativeOperator(condition.Operator));
+                element.Add(new XAttribute("value", FormatValue(value)));
+                return element;
+            case ConditionOperator.Last7Days:
+            case ConditionOperator.Next7Days:
+                element.AddAttribute("operator",
+                    condition.Operator == ConditionOperator.Last7Days ? "last-x-days" : "next-x-days");
+                element.Add(new XAttribute("value", "7"));
+                return element;
+            default:
+                element.AddAttribute("operator", SimpleOperator(condition.Operator));
+                if (condition.Operator is ConditionOperator.On or ConditionOperator.OnOrAfter or ConditionOperator.OnOrBefore
+                    && value is DateTime dateValue)
+                {
+                    element.Add(new XAttribute("value", dateValue.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
+                }
+                else if (!IsValueLessOperator(condition.Operator))
+                {
+                    element.Add(new XAttribute("value", FormatValue(value)));
+                }
+
+                return element;
+        }
+    }
+
+    private static bool IsValueLessOperator(ConditionOperator conditionOperator) => conditionOperator is
+        ConditionOperator.Yesterday or ConditionOperator.Today or ConditionOperator.Tomorrow or
+        ConditionOperator.ThisWeek or ConditionOperator.ThisMonth or ConditionOperator.ThisYear or
+        ConditionOperator.NextWeek or ConditionOperator.NextMonth or ConditionOperator.NextYear or
+        ConditionOperator.EqualUserTeams or ConditionOperator.EqualUserOrUserTeams;
+
+    /// <summary>Numbers unaliased link-entities the way the SDK names them: account1, contact2, ...</summary>
+    private sealed class LinkCounter
+    {
+        public int Next() => ++Value;
+
+        private int Value { get; set; }
+    }
+
+    private static XElement BuildLink(LinkEntity link, LinkCounter counter)
+    {
+        var element = new XElement("link-entity",
+            new XAttribute("name", link.LinkToEntityName),
+            new XAttribute("from", link.LinkToAttributeName),
+            new XAttribute("to", link.LinkFromAttributeName));
+        // The SDK returns an unaliased link's columns as "<entity><n>.<attribute>", n counting
+        // link-entities from 1 in query order. Give the link that alias explicitly so the Web API
+        // returns the same keys.
+        var index = counter.Next();
+        var alias = string.IsNullOrWhiteSpace(link.EntityAlias) ? link.LinkToEntityName + index : link.EntityAlias;
+        element.Add(new XAttribute("alias", alias));
+
+        if (link.JoinOperator == JoinOperator.LeftOuter)
+        {
+            element.Add(new XAttribute("link-type", "outer"));
+        }
+        else if (link.JoinOperator == JoinOperator.Natural)
+        {
+            element.Add(new XAttribute("link-type", "natural"));
+        }
+
+        AddColumns(element, link.Columns);
+        AddFilter(element, link.LinkCriteria);
+        foreach (var nested in link.LinkEntities)
+        {
+            element.Add(BuildLink(nested, counter));
+        }
+
+        foreach (var order in link.Orders)
+        {
+            element.Add(BuildOrder(order.AttributeName, order.OrderType));
+        }
+
+        return element;
+    }
+
+    private static XElement BuildOrder(string attributeName, OrderType orderType)
+    {
+        var element = new XElement("order", new XAttribute("attribute", attributeName));
+        if (orderType == OrderType.Descending)
+        {
+            element.Add(new XAttribute("descending", "true"));
+        }
+
+        return element;
+    }
+
+    private static string SimpleOperator(ConditionOperator conditionOperator) => conditionOperator switch
+    {
+        ConditionOperator.Equal => "eq",
+        ConditionOperator.NotEqual => "ne",
+        ConditionOperator.Like => "like",
+        ConditionOperator.NotLike => "not-like",
+        ConditionOperator.GreaterThan => "gt",
+        ConditionOperator.LessThan => "lt",
+        ConditionOperator.GreaterEqual => "ge",
+        ConditionOperator.LessEqual => "le",
+        ConditionOperator.On => "on",
+        ConditionOperator.OnOrAfter => "on-or-after",
+        ConditionOperator.OnOrBefore => "on-or-before",
+        ConditionOperator.Yesterday => "yesterday",
+        ConditionOperator.Today => "today",
+        ConditionOperator.Tomorrow => "tomorrow",
+        ConditionOperator.LastWeek => "last-week",
+        ConditionOperator.ThisWeek => "this-week",
+        ConditionOperator.NextWeek => "next-week",
+        ConditionOperator.LastMonth => "last-month",
+        ConditionOperator.ThisMonth => "this-month",
+        ConditionOperator.NextMonth => "next-month",
+        ConditionOperator.LastYear => "last-year",
+        ConditionOperator.ThisYear => "this-year",
+        ConditionOperator.NextYear => "next-year",
+        ConditionOperator.EqualUserTeams => "eq-userteams",
+        ConditionOperator.EqualUserOrUserTeams => "eq-useroruserteams",
+        _ => throw new NotSupportedException(
+            $"Condition operator '{conditionOperator}' has no FetchXML translation yet.")
+    };
+
+    private static string RelativeOperator(ConditionOperator conditionOperator) => conditionOperator switch
+    {
+        ConditionOperator.LastXHours => "last-x-hours",
+        ConditionOperator.NextXHours => "next-x-hours",
+        ConditionOperator.LastXDays => "last-x-days",
+        ConditionOperator.NextXDays => "next-x-days",
+        ConditionOperator.LastXWeeks => "last-x-weeks",
+        ConditionOperator.NextXWeeks => "next-x-weeks",
+        ConditionOperator.LastXYears => "last-x-years",
+        ConditionOperator.NextXYears => "next-x-years",
+        ConditionOperator.OlderThanXMinutes => "olderthan-x-minutes",
+        ConditionOperator.OlderThanXHours => "olderthan-x-hours",
+        ConditionOperator.OlderThanXDays => "olderthan-x-days",
+        ConditionOperator.OlderThanXWeeks => "olderthan-x-weeks",
+        ConditionOperator.OlderThanXYears => "olderthan-x-years",
+        _ => throw new NotSupportedException(
+            $"Relative condition operator '{conditionOperator}' has no FetchXML translation yet.")
+    };
+
+    private static string FormatValue(object? value) => value switch
+    {
+        null => string.Empty,
+        EntityReference reference => reference.Id.ToString("D"),
+        Guid guid => guid.ToString("D"),
+        DateTime dateTime => dateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+        bool boolean => boolean ? "1" : "0",
+        Money money => money.Value.ToString(CultureInfo.InvariantCulture),
+        OptionSetValue optionSet => optionSet.Value.ToString(CultureInfo.InvariantCulture),
+        decimal decimalValue => decimalValue.ToString(CultureInfo.InvariantCulture),
+        double doubleValue => doubleValue.ToString("R", CultureInfo.InvariantCulture),
+        float floatValue => floatValue.ToString("R", CultureInfo.InvariantCulture),
+        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+        _ => value.ToString() ?? string.Empty
+    };
+
+    private static XElement AddAttribute(this XElement element, string name, string value)
+    {
+        element.Add(new XAttribute(name, value));
+        return element;
+    }
+}

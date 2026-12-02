@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Excp.Crm.Sdk: the public, dependency-free CRM types shared by every org's ISV app.
+    Namespaces mirror the Microsoft SDK so ported code changes only its using lines:
+      Microsoft.Xrm.Sdk          -> Excp.Crm.Sdk
+      Microsoft.Xrm.Sdk.Query    -> Excp.Crm.Sdk.Query
+      Microsoft.Xrm.Sdk.Messages -> Excp.Crm.Sdk.Messages
+      Microsoft.Crm.Sdk.Messages -> Excp.Crm.Sdk.Messages
+      Microsoft.Xrm.Sdk.Metadata -> Excp.Crm.Sdk.Metadata
+    Org-neutral: no entity, field or page of any org belongs here.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Excp.Crm.Sdk</RootNamespace>
+  </PropertyGroup>
+</Project>
