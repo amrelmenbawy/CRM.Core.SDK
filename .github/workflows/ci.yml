@@ -166,6 +166,22 @@ jobs:
           --output artifacts/packages
           -p:PackageVersion=0.0.0-ci.${{ github.run_number }}
 
+      # Catch packaging regressions before a release tag does.
+      - name: Check package contents
+        run: |
+          set -euo pipefail
+          for package in artifacts/packages/*.nupkg; do
+            listing=$(unzip -l "$package")
+            for expected in README.md lib/net10.0/ .xml .nuspec; do
+              if ! grep -q -- "$expected" <<<"$listing"; then
+                echo "::error::$package has no $expected"
+                exit 1
+              fi
+            done
+          done
+          unzip -p artifacts/packages/Excp.Crm.WebApi.*.nupkg Excp.Crm.WebApi.nuspec | grep -q 'id="Excp.Crm.Sdk"' \
+            || { echo "::error::Excp.Crm.WebApi does not depend on Excp.Crm.Sdk"; exit 1; }
+
       - name: Upload packages
         uses: actions/upload-artifact@v7
         with:

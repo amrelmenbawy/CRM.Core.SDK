@@ -1,0 +1,14 @@
+# Build output
+bin/
+obj/
+artifacts/
+TestResults/
+
+# IDE
+.vs/
+.idea/
+*.user
+*.suo
+
+# Never commit local NuGet credentials
+nuget.local.config

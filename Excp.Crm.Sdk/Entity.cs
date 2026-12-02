@@ -28,7 +28,7 @@ public class Entity
     /// <summary>Formatted display values returned by CRM, keyed by attribute logical name.</summary>
     public FormattedValueCollection FormattedValues { get; } = new();
 
-    /// <summary>Related records retrieved through <see cref="RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
+    /// <summary>Related records retrieved through <see cref="Messages.RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
     public Dictionary<Relationship, EntityCollection> RelatedEntities { get; } = new();
 
     public object? this[string attributeName]

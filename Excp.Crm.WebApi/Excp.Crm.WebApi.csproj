@@ -9,6 +9,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Excp.Crm.WebApi</RootNamespace>
   </PropertyGroup>
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Excp.Crm.WebApi</PackageId>
+    <Description>Runs Excp.Crm.Sdk calls (Create, Retrieve, Update, Delete, RetrieveMultiple, Associate, Execute) against the Dynamics 365 Customer Engagement (on-premises) Web API with Windows authentication. Register with services.AddExcpCrm(configuration).</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
   <ItemGroup>
     <!-- DI, options and configuration binding come from the ASP.NET Core shared framework. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

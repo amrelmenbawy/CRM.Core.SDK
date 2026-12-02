@@ -15,4 +15,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Excp.Crm.Sdk</RootNamespace>
   </PropertyGroup>
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Excp.Crm.Sdk</PackageId>
+    <Description>Microsoft.Xrm.Sdk-style types for Dynamics 365 Customer Engagement (on-premises): IOrganizationService, Entity, EntityReference, QueryExpression, FetchExpression, ConditionOperator, OrganizationRequest/Response and metadata types. No dependency on Microsoft.Xrm.Sdk or on any transport. Use with Excp.Crm.WebApi.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>
