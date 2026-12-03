@@ -1124,6 +1124,23 @@ public sealed class WebApiOrganizationService : IOrganizationService
     private const string FormattedValueSuffix = "@OData.Community.Display.V1.FormattedValue";
     private const string LookupLogicalNameSuffix = "@Microsoft.Dynamics.CRM.lookuplogicalname";
 
+    /// <summary>W/"12345" → "12345" (the SDK's RowVersion is the bare version number).</summary>
+    internal static string? ParseRowVersion(string? etag)
+    {
+        if (string.IsNullOrWhiteSpace(etag))
+        {
+            return null;
+        }
+
+        var value = etag.Trim();
+        if (value.StartsWith("W/", StringComparison.Ordinal))
+        {
+            value = value[2..];
+        }
+
+        return value.Trim('"');
+    }
+
     private async Task<Entity> ToEntityAsync(
         string entityLogicalName,
         CrmEntitySetInfo info,
@@ -1138,6 +1155,11 @@ public sealed class WebApiOrganizationService : IOrganizationService
             && Guid.TryParse(idElement.GetString(), out var id))
         {
             entity.Id = id;
+        }
+
+        if (record.TryGetProperty("@odata.etag", out var etagElement))
+        {
+            entity.RowVersion = ParseRowVersion(etagElement.GetString());
         }
 
         var formattedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

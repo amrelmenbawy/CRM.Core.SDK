@@ -57,8 +57,55 @@ public static class FetchXmlBuilder
             linkElement.Add(BuildOrder(order.AttributeName[(separator + 1)..], order.OrderType));
         }
 
+        ResolveConditionEntityNames(entity, query.EntityName);
         fetch.Add(entity);
         return fetch.ToString(SaveOptions.DisableFormatting);
+    }
+
+    /// <summary>
+    /// ConditionExpression.EntityName → FetchXML entityname: must name a link-entity alias. The root
+    /// entity's own name is dropped (a root-filter condition is on the root already); a link-entity's
+    /// logical name is mapped to its alias. Anything else is an error, never a silent change of meaning.
+    /// </summary>
+    private static void ResolveConditionEntityNames(XElement rootEntity, string rootEntityName)
+    {
+        var links = rootEntity.Descendants("link-entity").ToList();
+        foreach (var condition in rootEntity.Descendants("condition").ToList())
+        {
+            var attribute = condition.Attribute("entityname");
+            if (attribute == null)
+            {
+                continue;
+            }
+
+            if (condition.Ancestors("link-entity").Any())
+            {
+                throw new NotSupportedException(
+                    $"ConditionExpression.EntityName ('{attribute.Value}') is only supported in the root entity's criteria, not in LinkCriteria.");
+            }
+
+            var name = attribute.Value;
+            if (links.Any(link => string.Equals((string?)link.Attribute("alias"), name, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (string.Equals(name, rootEntityName, StringComparison.OrdinalIgnoreCase))
+            {
+                attribute.Remove();
+                continue;
+            }
+
+            var byName = links.Where(link => string.Equals((string?)link.Attribute("name"), name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (byName.Count == 1 && byName[0].Attribute("alias") is { } alias)
+            {
+                attribute.Value = alias.Value;
+                continue;
+            }
+
+            throw new NotSupportedException(
+                $"ConditionExpression.EntityName '{name}' does not match the root entity or exactly one link-entity alias or name in the query.");
+        }
     }
 
     public static string Build(QueryByAttribute query)
@@ -160,6 +207,12 @@ public static class FetchXmlBuilder
     private static XElement BuildCondition(ConditionExpression condition)
     {
         var element = new XElement("condition", new XAttribute("attribute", condition.AttributeName));
+        if (!string.IsNullOrWhiteSpace(condition.EntityName))
+        {
+            // Resolved to a link-entity alias (or dropped for the root entity) in ResolveConditionEntityNames.
+            element.Add(new XAttribute("entityname", condition.EntityName));
+        }
+
         var value = condition.Value;
 
         switch (condition.Operator)
