@@ -202,6 +202,31 @@ public sealed class RetrieveAttributeResponse : OrganizationResponse
     public AttributeMetadata AttributeMetadata => (AttributeMetadata)Results["AttributeMetadata"]!;
 }
 
+/// <summary>
+/// Mirror of Microsoft.Xrm.Sdk.Messages.RetrieveRelationshipRequest: one relationship's metadata,
+/// by <see cref="Name"/> (schema name) or <see cref="MetadataId"/>. The response's
+/// <see cref="RetrieveRelationshipResponse.RelationshipMetadata"/> is a
+/// <see cref="OneToManyRelationshipMetadata"/> or a <see cref="ManyToManyRelationshipMetadata"/>.
+/// </summary>
+public sealed class RetrieveRelationshipRequest : OrganizationRequest
+{
+    public RetrieveRelationshipRequest() : base("RetrieveRelationship")
+    {
+    }
+
+    public string? Name { get; set; }
+
+    public Guid MetadataId { get; set; }
+
+    /// <summary>Accepted for compatibility. The Web API returns the published definition.</summary>
+    public bool RetrieveAsIfPublished { get; set; }
+}
+
+public sealed class RetrieveRelationshipResponse : OrganizationResponse
+{
+    public RelationshipMetadataBase RelationshipMetadata => (RelationshipMetadataBase)Results["RelationshipMetadata"]!;
+}
+
 /// <summary>Mirror of Microsoft.Xrm.Sdk.Messages.SetBusinessSystemUserRequest.</summary>
 public sealed class SetBusinessSystemUserRequest : OrganizationRequest
 {

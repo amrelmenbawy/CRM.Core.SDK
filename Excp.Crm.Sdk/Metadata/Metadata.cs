@@ -65,3 +65,69 @@ public sealed class StringAttributeMetadata : AttributeMetadata
 {
     public int? MaxLength { get; set; }
 }
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.Metadata.RelationshipType.</summary>
+public enum RelationshipType
+{
+    OneToManyRelationship = 0,
+    Default = 0,
+    ManyToManyRelationship = 1
+}
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.Metadata.RelationshipMetadataBase.</summary>
+public abstract class RelationshipMetadataBase
+{
+    public Guid? MetadataId { get; set; }
+
+    public string? SchemaName { get; set; }
+
+    public RelationshipType RelationshipType { get; set; }
+
+    public bool? IsCustomRelationship { get; set; }
+
+    public bool? IsManaged { get; set; }
+
+    public bool? IsValidForAdvancedFind { get; set; }
+
+    public string? IntroducedVersion { get; set; }
+}
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.Metadata.OneToManyRelationshipMetadata (also used for N:1).</summary>
+public sealed class OneToManyRelationshipMetadata : RelationshipMetadataBase
+{
+    public OneToManyRelationshipMetadata() => RelationshipType = RelationshipType.OneToManyRelationship;
+
+    public string? ReferencedEntity { get; set; }
+
+    public string? ReferencedAttribute { get; set; }
+
+    public string? ReferencingEntity { get; set; }
+
+    public string? ReferencingAttribute { get; set; }
+
+    public string? ReferencedEntityNavigationPropertyName { get; set; }
+
+    public string? ReferencingEntityNavigationPropertyName { get; set; }
+
+    public bool? IsHierarchical { get; set; }
+}
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.Metadata.ManyToManyRelationshipMetadata.</summary>
+public sealed class ManyToManyRelationshipMetadata : RelationshipMetadataBase
+{
+    public ManyToManyRelationshipMetadata() => RelationshipType = RelationshipType.ManyToManyRelationship;
+
+    public string? Entity1LogicalName { get; set; }
+
+    public string? Entity2LogicalName { get; set; }
+
+    public string? IntersectEntityName { get; set; }
+
+    public string? Entity1IntersectAttribute { get; set; }
+
+    public string? Entity2IntersectAttribute { get; set; }
+
+    public string? Entity1NavigationPropertyName { get; set; }
+
+    public string? Entity2NavigationPropertyName { get; set; }
+}

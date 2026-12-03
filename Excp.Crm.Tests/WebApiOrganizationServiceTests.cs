@@ -259,7 +259,7 @@ public class WebApiOrganizationServiceTests
     }
 
     [Fact]
-    public void Crm_error_surfaces_as_exception_with_crm_message()
+    public void Crm_error_surfaces_as_fault_exception_with_crm_message_and_code()
     {
         var (service, crm) = Create();
         crm.WithEntity("account", "accounts", "accountid")
@@ -267,8 +267,11 @@ public class WebApiOrganizationServiceTests
                 """{"error":{"code":"0x80040217","message":"account With Id = 1 Does Not Exist"}}""",
                 HttpStatusCode.NotFound);
 
-        var error = Assert.Throws<HttpRequestException>(() => service.RetrieveMultiple(new QueryExpression("account")));
+        var error = Assert.Throws<FaultException<OrganizationServiceFault>>(() => service.RetrieveMultiple(new QueryExpression("account")));
 
         Assert.Contains("Does Not Exist", error.Message);
+        Assert.Equal("account With Id = 1 Does Not Exist", error.Detail.Message);
+        Assert.Equal(unchecked((int)0x80040217), error.Detail.ErrorCode);
+        Assert.Equal(HttpStatusCode.NotFound, error.StatusCode);
     }
 }

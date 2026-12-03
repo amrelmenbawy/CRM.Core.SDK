@@ -40,6 +40,7 @@ public class AccountsController(IOrganizationService service) : ControllerBase
 ```
 
 Every method has an `...Async` version that takes a `CancellationToken`; prefer those in new code.
+Classes that only need the async calls can take `IOrganizationServiceAsync`, which is registered too.
 
 ## Compatibility
 

@@ -374,6 +374,17 @@ public sealed class WebApiOrganizationService : IOrganizationService
                 return response;
             }
 
+            case RetrieveRelationshipRequest retrieveRelationship:
+            {
+                var metadataJson = await _client.GetRelationshipMetadataAsync(
+                    retrieveRelationship.Name,
+                    retrieveRelationship.MetadataId,
+                    cancellationToken);
+                var response = new RetrieveRelationshipResponse();
+                response.Results["RelationshipMetadata"] = BuildRelationshipMetadata(metadataJson);
+                return response;
+            }
+
             case SetBusinessSystemUserRequest setBusiness:
             {
                 // The Web API action is bound to systemuser and takes entity-valued parameters:
@@ -469,6 +480,12 @@ public sealed class WebApiOrganizationService : IOrganizationService
                 BusinessId = GetGuid("BusinessId"),
                 UserId = GetGuid("UserId"),
                 ReassignPrincipal = Get("ReassignPrincipal") as EntityReference ?? new EntityReference()
+            },
+            "RetrieveRelationship" => new RetrieveRelationshipRequest
+            {
+                Name = Get("Name") as string,
+                MetadataId = GetGuid("MetadataId"),
+                RetrieveAsIfPublished = Get("RetrieveAsIfPublished") is true
             },
             "RetrieveAttribute" => new RetrieveAttributeRequest
             {
@@ -951,6 +968,83 @@ public sealed class WebApiOrganizationService : IOrganizationService
             enumMetadata.OptionSet = options;
         }
 
+        return result;
+    }
+
+    private static RelationshipMetadataBase BuildRelationshipMetadata(JsonElement metadata)
+    {
+        string? Text(string name) => metadata.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+        bool? Flag(string name)
+        {
+            if (!metadata.TryGetProperty(name, out var value))
+            {
+                return null;
+            }
+
+            // Managed properties come back as {"Value": true, ...}; plain flags as true/false.
+            if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("Value", out var inner))
+            {
+                value = inner;
+            }
+
+            return value.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null
+            };
+        }
+
+        var odataType = Text("@odata.type") ?? string.Empty;
+        var relationshipType = Text("RelationshipType");
+        var isManyToMany = odataType.EndsWith("ManyToManyRelationshipMetadata", StringComparison.Ordinal)
+                           || string.Equals(relationshipType, "ManyToManyRelationship", StringComparison.Ordinal)
+                           || metadata.TryGetProperty("IntersectEntityName", out _);
+
+        RelationshipMetadataBase result;
+        if (isManyToMany)
+        {
+            result = new ManyToManyRelationshipMetadata
+            {
+                Entity1LogicalName = Text("Entity1LogicalName"),
+                Entity2LogicalName = Text("Entity2LogicalName"),
+                IntersectEntityName = Text("IntersectEntityName"),
+                Entity1IntersectAttribute = Text("Entity1IntersectAttribute"),
+                Entity2IntersectAttribute = Text("Entity2IntersectAttribute"),
+                Entity1NavigationPropertyName = Text("Entity1NavigationPropertyName"),
+                Entity2NavigationPropertyName = Text("Entity2NavigationPropertyName")
+            };
+        }
+        else if (odataType.EndsWith("OneToManyRelationshipMetadata", StringComparison.Ordinal)
+                 || string.Equals(relationshipType, "OneToManyRelationship", StringComparison.Ordinal)
+                 || metadata.TryGetProperty("ReferencingEntity", out _))
+        {
+            result = new OneToManyRelationshipMetadata
+            {
+                ReferencedEntity = Text("ReferencedEntity"),
+                ReferencedAttribute = Text("ReferencedAttribute"),
+                ReferencingEntity = Text("ReferencingEntity"),
+                ReferencingAttribute = Text("ReferencingAttribute"),
+                ReferencedEntityNavigationPropertyName = Text("ReferencedEntityNavigationPropertyName"),
+                ReferencingEntityNavigationPropertyName = Text("ReferencingEntityNavigationPropertyName"),
+                IsHierarchical = Flag("IsHierarchical")
+            };
+        }
+        else
+        {
+            throw new NotSupportedException(
+                $"CRM returned relationship metadata of an unknown type '{odataType}'.");
+        }
+
+        result.SchemaName = Text("SchemaName");
+        result.MetadataId = Guid.TryParse(Text("MetadataId"), out var metadataId) ? metadataId : null;
+        result.IsCustomRelationship = Flag("IsCustomRelationship");
+        result.IsManaged = Flag("IsManaged");
+        result.IsValidForAdvancedFind = Flag("IsValidForAdvancedFind");
+        result.IntroducedVersion = Text("IntroducedVersion");
         return result;
     }
 
@@ -1587,23 +1681,99 @@ public sealed class WebApiOrganizationService : IOrganizationService
         throw new InvalidOperationException("FetchXML does not contain a root <entity name=\"...\"> element.");
     }
 
+    /// <summary>
+    /// ExecuteMultiple. Runs of Create / Update / Delete requests go to CRM as one $batch POST
+    /// (up to 1,000 per batch), each as its own non-transactional part, like the SDK. Any other
+    /// request, an Update that clears a lookup (that needs extra calls), or a request whose
+    /// payload cannot be built, runs on its own in order. Results keep the SDK's shape:
+    /// <see cref="ExecuteMultipleSettings.ReturnResponses"/> decides whether successes are
+    /// listed, faults are always listed, and without
+    /// <see cref="ExecuteMultipleSettings.ContinueOnError"/> nothing runs after the first fault.
+    /// </summary>
     private async Task<ExecuteMultipleResponse> ExecuteMultipleAsync(
         ExecuteMultipleRequest request,
         CancellationToken cancellationToken)
     {
+        var settings = request.Settings ?? new ExecuteMultipleSettings();
         var response = new ExecuteMultipleResponse();
-        for (var index = 0; index < request.Requests.Count; index++)
+        var index = 0;
+        while (index < request.Requests.Count)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var run = new List<(int Index, OrganizationRequest Request, CrmBatchOperation Operation)>();
+            while (index < request.Requests.Count && run.Count < CrmWebApiClient.MaxBatchRequests)
+            {
+                var item = NormalizeRequest(request.Requests[index]);
+                CrmBatchOperation? operation;
+                try
+                {
+                    operation = await TryBuildBatchOperationAsync(item, cancellationToken);
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                {
+                    // Run it on its own below: that records the same error as this request's fault.
+                    operation = null;
+                }
+
+                if (operation is null)
+                {
+                    break;
+                }
+
+                run.Add((index, item, operation));
+                index++;
+            }
+
+            if (run.Count > 0)
+            {
+                var results = await _client.ExecuteBatchAsync(
+                    run.Select(entry => entry.Operation).ToList(),
+                    settings.ContinueOnError,
+                    cancellationToken);
+                for (var position = 0; position < run.Count; position++)
+                {
+                    var (requestIndex, item, _) = run[position];
+                    Exception? fault = null;
+                    OrganizationResponse? itemResponse = null;
+                    if (position >= results.Count)
+                    {
+                        fault = new InvalidOperationException(
+                            "CRM returned no response for this request in the $batch, so it was not run.");
+                    }
+                    else if (!results[position].IsSuccess)
+                    {
+                        fault = results[position].ToException();
+                    }
+                    else
+                    {
+                        (itemResponse, fault) = BuildBatchItemResponse(item, results[position]);
+                    }
+
+                    if (fault is not null)
+                    {
+                        response.Responses.Add(new ExecuteMultipleResponseItem { RequestIndex = requestIndex, Fault = fault });
+                        if (!settings.ContinueOnError)
+                        {
+                            return response;
+                        }
+                    }
+                    else if (settings.ReturnResponses)
+                    {
+                        response.Responses.Add(new ExecuteMultipleResponseItem { RequestIndex = requestIndex, Response = itemResponse });
+                    }
+                }
+
+                continue;
+            }
+
+            // A request that cannot go in a $batch: run it on its own.
             try
             {
                 var itemResponse = await ExecuteAsync(request.Requests[index], cancellationToken);
-                if (request.Settings.ReturnResponses)
+                if (settings.ReturnResponses)
                 {
-                    response.Responses.Add(new ExecuteMultipleResponseItem
-                    {
-                        RequestIndex = index,
-                        Response = itemResponse
-                    });
+                    response.Responses.Add(new ExecuteMultipleResponseItem { RequestIndex = index, Response = itemResponse });
                 }
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
@@ -1611,19 +1781,90 @@ public sealed class WebApiOrganizationService : IOrganizationService
                 // The SDK never throws for a per-request fault: it records it and either
                 // stops (ContinueOnError = false) or keeps going (ContinueOnError = true).
                 // The caller cancelling is not a per-request fault, so it propagates.
-                response.Responses.Add(new ExecuteMultipleResponseItem
+                response.Responses.Add(new ExecuteMultipleResponseItem { RequestIndex = index, Fault = ex });
+                if (!settings.ContinueOnError)
                 {
-                    RequestIndex = index,
-                    Fault = ex
-                });
-                if (!request.Settings.ContinueOnError)
-                {
-                    break;
+                    return response;
                 }
             }
+
+            index++;
         }
 
         return response;
+    }
+
+    /// <summary>
+    /// The $batch part for a Create / Update / Delete, or null when the request must run on its
+    /// own (other messages, or an Update that clears a lookup, which needs extra DELETE calls).
+    /// </summary>
+    private async Task<CrmBatchOperation?> TryBuildBatchOperationAsync(
+        OrganizationRequest request,
+        CancellationToken cancellationToken)
+    {
+        switch (request)
+        {
+            case CreateRequest create when create.Target is not null:
+            {
+                ArgumentException.ThrowIfNullOrEmpty(create.Target.LogicalName, "CreateRequest.Target.LogicalName");
+                var info = await _client.GetEntitySetInfoAsync(create.Target.LogicalName, cancellationToken);
+                var plan = await BuildWritePlanAsync(create.Target, cancellationToken);
+                return new CrmBatchOperation(
+                    HttpMethod.Post,
+                    $"{_client.ApiPath}/{Uri.EscapeDataString(info.EntitySetName)}",
+                    plan.Payload);
+            }
+
+            case UpdateRequest update when update.Target is not null:
+            {
+                ArgumentException.ThrowIfNullOrEmpty(update.Target.LogicalName, "UpdateRequest.Target.LogicalName");
+                var plan = await BuildWritePlanAsync(update.Target, cancellationToken);
+                if (plan.LookupsToClear.Count > 0)
+                {
+                    return null;
+                }
+
+                var info = await _client.GetEntitySetInfoAsync(update.Target.LogicalName, cancellationToken);
+                return new CrmBatchOperation(
+                    HttpMethod.Patch,
+                    $"{_client.ApiPath}/{Uri.EscapeDataString(info.EntitySetName)}({update.Target.Id:D})",
+                    plan.Payload,
+                    new Dictionary<string, string> { ["If-Match"] = "*" });
+            }
+
+            case DeleteRequest delete when delete.Target is not null:
+            {
+                ArgumentException.ThrowIfNullOrEmpty(delete.Target.LogicalName, "DeleteRequest.Target.LogicalName");
+                var info = await _client.GetEntitySetInfoAsync(delete.Target.LogicalName, cancellationToken);
+                return new CrmBatchOperation(
+                    HttpMethod.Delete,
+                    $"{_client.ApiPath}/{Uri.EscapeDataString(info.EntitySetName)}({delete.Target.Id:D})");
+            }
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>The SDK response for a successful $batch part, or the reason it cannot be built.</summary>
+    private static (OrganizationResponse? Response, Exception? Fault) BuildBatchItemResponse(
+        OrganizationRequest request,
+        CrmBatchResult result)
+    {
+        if (request is not CreateRequest)
+        {
+            return (new OrganizationResponse(), null);
+        }
+
+        if (!CrmWebApiClient.TryGetCreatedId(result, out var id))
+        {
+            return (null, new InvalidOperationException(
+                "CRM created the record in a $batch but did not return its id (no OData-EntityId or Location header)."));
+        }
+
+        var response = new CreateResponse();
+        response.Results["id"] = id;
+        return (response, null);
     }
 
     private async Task ChangeTeamMembersAsync(
