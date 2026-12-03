@@ -13,6 +13,9 @@ public class OrganizationRequest
 
     public string RequestName { get; set; } = string.Empty;
 
+    /// <summary>Caller-chosen id for the request, like the SDK's. Not sent to CRM.</summary>
+    public Guid? RequestId { get; set; }
+
     public ParameterCollection Parameters { get; } = new();
 
     public object? this[string parameterName]
@@ -56,6 +59,11 @@ public sealed class ExecuteMultipleResponseItem
 {
     public OrganizationResponse? Response { get; set; }
 
+    /// <summary>
+    /// The error for this request. The SDK types this as OrganizationServiceFault; here it is the
+    /// exception the request failed with, usually a <see cref="FaultException{TDetail}"/> whose
+    /// <c>Detail</c> is that fault. <c>Fault.Message</c> works the same way in both.
+    /// </summary>
     public Exception? Fault { get; set; }
 
     public int RequestIndex { get; set; }

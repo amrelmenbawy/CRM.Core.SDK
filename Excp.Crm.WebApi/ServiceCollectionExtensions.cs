@@ -11,7 +11,7 @@ public static class ServiceCollectionExtensions
     /// <list type="bullet">
     /// <item><see cref="CrmConnectionOptions"/> (validated: Crm:Url must be absolute, Crm:ApiVersion must parse)</item>
     /// <item><see cref="CrmWebApiClient"/> as a singleton (one HttpClient for the app)</item>
-    /// <item><see cref="IOrganizationService"/> / <see cref="WebApiOrganizationService"/> (scoped)</item>
+    /// <item><see cref="IOrganizationService"/>, <see cref="IOrganizationServiceAsync"/> and <see cref="WebApiOrganizationService"/> (scoped, one instance)</item>
     /// <item><see cref="ICrmServiceFactory"/> (scoped)</item>
     /// </list>
     /// </summary>
@@ -43,6 +43,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(_ => new CrmWebApiClient(options));
         services.AddScoped<WebApiOrganizationService>();
         services.AddScoped<IOrganizationService>(provider => provider.GetRequiredService<WebApiOrganizationService>());
+        services.AddScoped<IOrganizationServiceAsync>(provider => provider.GetRequiredService<WebApiOrganizationService>());
         services.AddScoped<ICrmServiceFactory, CrmServiceFactory>();
         return services;
     }

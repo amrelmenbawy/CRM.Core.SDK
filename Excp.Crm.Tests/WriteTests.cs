@@ -199,13 +199,16 @@ public class WriteTests
             """{"error":{"code":"0x80040265","message":"A plug-in rejected the update"}}""",
             HttpStatusCode.BadRequest);
 
-        var error = Assert.Throws<HttpRequestException>(() =>
+        var error = Assert.Throws<FaultException<OrganizationServiceFault>>(() =>
             service.Update(new Entity("contact", ContactId) { ["new_passportno"] = "P1234567" }));
 
         Assert.Contains("new_passportno", error.Message);
         Assert.Contains("A plug-in rejected the update", error.Message);
         Assert.DoesNotContain("P1234567", error.Message);
         Assert.Equal(HttpStatusCode.BadRequest, error.StatusCode);
+        // The fault itself carries CRM's text only, never the payload.
+        Assert.Equal("A plug-in rejected the update", error.Detail.Message);
+        Assert.Equal(unchecked((int)0x80040265), error.Detail.ErrorCode);
     }
 
     [Fact]
@@ -216,7 +219,7 @@ public class WriteTests
             """{"error":{"code":"0x80040265","message":"Duplicate"}}""",
             HttpStatusCode.BadRequest);
 
-        var error = Assert.Throws<HttpRequestException>(() =>
+        var error = Assert.Throws<FaultException<OrganizationServiceFault>>(() =>
             service.Create(new Entity("contact") { ["new_passportno"] = "P7654321" }));
 
         Assert.Contains("new_passportno", error.Message);

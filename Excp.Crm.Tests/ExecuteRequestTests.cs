@@ -160,7 +160,8 @@ public class ExecuteRequestTests
     }
 
     private static FakeCrmHandler AddAccountCreate(FakeCrmHandler crm)
-        => crm.WithEntity("account", "accounts", "accountid", ("name", "String"))
+        => crm.WithBatch()
+            .WithEntity("account", "accounts", "accountid", ("name", "String"))
             .On("POST", "api/data/v9.0/accounts", (_, body) =>
             {
                 if (body!.Contains("bad", StringComparison.Ordinal))

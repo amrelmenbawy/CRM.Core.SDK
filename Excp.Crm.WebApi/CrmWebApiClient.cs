@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using Excp.Crm.Sdk;
 
 namespace Excp.Crm.WebApi;
 
@@ -390,6 +391,34 @@ public sealed class CrmWebApiClient : IDisposable
             : $"/{metadataType}?$select=LogicalName,AttributeType,DisplayName,Description&$expand=OptionSet($select=Options)";
 
         using var document = await GetJsonAsync(path, cancellationToken);
+        return document.RootElement.Clone();
+    }
+
+    /// <summary>
+    /// Raw relationship metadata for RetrieveRelationshipRequest, by schema name or MetadataId.
+    /// CRM answers with the concrete type in "@odata.type" (OneToMany or ManyToMany).
+    /// Not cached: callers keep the result themselves, as with the SDK.
+    /// </summary>
+    public async Task<JsonElement> GetRelationshipMetadataAsync(
+        string? schemaName,
+        Guid metadataId,
+        CancellationToken cancellationToken)
+    {
+        string key;
+        if (!string.IsNullOrWhiteSpace(schemaName))
+        {
+            key = $"SchemaName='{Uri.EscapeDataString(schemaName.Replace("'", "''", StringComparison.Ordinal))}'";
+        }
+        else if (metadataId != Guid.Empty)
+        {
+            key = metadataId.ToString("D");
+        }
+        else
+        {
+            throw new ArgumentException("RetrieveRelationshipRequest needs Name (the schema name) or MetadataId.");
+        }
+
+        using var document = await GetJsonAsync($"api/data/{ApiVersion}/RelationshipDefinitions({key})", cancellationToken);
         return document.RootElement.Clone();
     }
 
@@ -1051,11 +1080,9 @@ public sealed class CrmWebApiClient : IDisposable
         var (statusCode, reasonPhrase, partBody) = ParseBatchPart(responseBody, boundary);
         if (statusCode < 200 || statusCode > 299)
         {
-            throw new HttpRequestException(
-                $"CRM $batch FetchXML request failed with HTTP {statusCode} {reasonPhrase}. " +
-                $"Body: {Preview(partBody)}",
-                null,
-                (HttpStatusCode)statusCode);
+            throw WithContext(
+                CreateFailure((HttpStatusCode)statusCode, partBody),
+                $"CRM $batch FetchXML request failed with HTTP {statusCode} {reasonPhrase}. ");
         }
 
         if (string.IsNullOrWhiteSpace(partBody))
@@ -1081,6 +1108,23 @@ public sealed class CrmWebApiClient : IDisposable
 
     private static (int StatusCode, string ReasonPhrase, string Body) ParseBatchPart(string responseBody, string boundary)
     {
+        var parts = ParseBatchResponses(responseBody, boundary);
+        if (parts.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"CRM $batch response did not contain an application/http part. Body preview: {Preview(responseBody)}");
+        }
+
+        return (parts[0].StatusCode, parts[0].ReasonPhrase, parts[0].Body);
+    }
+
+    /// <summary>
+    /// Every embedded HTTP response of a multipart/mixed $batch answer, in order. Change sets
+    /// (nested multipart parts) are flattened in place.
+    /// </summary>
+    internal static List<CrmBatchResult> ParseBatchResponses(string responseBody, string boundary)
+    {
+        var results = new List<CrmBatchResult>();
         var delimiter = "--" + boundary;
         foreach (var rawPart in responseBody.Split(delimiter, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -1096,20 +1140,30 @@ public sealed class CrmWebApiClient : IDisposable
                 continue;
             }
 
-            var partHeaders = part[..partHeadersEnd];
-            if (!partHeaders.Contains("application/http", StringComparison.OrdinalIgnoreCase))
+            var partHeaders = ReadHeaders(part[..partHeadersEnd]);
+            var partContent = part[(partHeadersEnd + BlankLineLength(part, partHeadersEnd))..];
+            if (partHeaders.TryGetValue("Content-Type", out var partType)
+                && partType.StartsWith("multipart/mixed", StringComparison.OrdinalIgnoreCase)
+                && BoundaryOf(partType) is { } innerBoundary)
+            {
+                results.AddRange(ParseBatchResponses(partContent, innerBoundary));
+                continue;
+            }
+
+            if (partType is null || !partType.Contains("application/http", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var embedded = part[(partHeadersEnd + BlankLineLength(part, partHeadersEnd))..];
-            var statusLineEnd = embedded.IndexOf('\n');
+            // A bodiless answer ("HTTP/1.1 204 No Content" and nothing else) has no line break
+            // left after the part was trimmed.
+            var statusLineEnd = partContent.IndexOf('\n');
             if (statusLineEnd < 0)
             {
-                continue;
+                statusLineEnd = partContent.Length;
             }
 
-            var statusLine = embedded[..statusLineEnd].Trim();
+            var statusLine = partContent[..statusLineEnd].Trim();
             var statusParts = statusLine.Split(' ', 3);
             if (statusParts.Length < 2 || !int.TryParse(statusParts[1], out var statusCode))
             {
@@ -1117,16 +1171,192 @@ public sealed class CrmWebApiClient : IDisposable
             }
 
             var reasonPhrase = statusParts.Length > 2 ? statusParts[2] : string.Empty;
-            var embeddedHeadersEnd = IndexOfBlankLine(embedded);
-            var partBody = embeddedHeadersEnd < 0
+            // The blank line ends the embedded response's headers; it can follow the status
+            // line directly (no headers), in which case it starts at statusLineEnd - 1 or earlier.
+            var blankLine = IndexOfBlankLine(partContent);
+            var headersStart = Math.Min(statusLineEnd + 1, partContent.Length);
+            var embeddedHeaders = blankLine < 0
+                ? ReadHeaders(partContent[headersStart..])
+                : blankLine > headersStart
+                    ? ReadHeaders(partContent[headersStart..blankLine])
+                    : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var partBody = blankLine < 0
                 ? string.Empty
-                : embedded[(embeddedHeadersEnd + BlankLineLength(embedded, embeddedHeadersEnd))..]
-                    .Trim('\r', '\n', '\uFEFF');
-            return (statusCode, reasonPhrase, partBody);
+                : partContent[(blankLine + BlankLineLength(partContent, blankLine))..].Trim('\r', '\n', '\uFEFF');
+
+            results.Add(new CrmBatchResult(statusCode, reasonPhrase, embeddedHeaders, partBody));
         }
 
-        throw new InvalidOperationException(
-            $"CRM $batch response did not contain an application/http part. Body preview: {Preview(responseBody)}");
+        return results;
+    }
+
+    private static Dictionary<string, string> ReadHeaders(string block)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in block.Split('\n'))
+        {
+            var colon = line.IndexOf(':');
+            if (colon > 0)
+            {
+                headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
+            }
+        }
+
+        return headers;
+    }
+
+    private static string? BoundaryOf(string contentType)
+    {
+        foreach (var parameter in contentType.Split(';'))
+        {
+            var pair = parameter.Split('=', 2);
+            if (pair.Length == 2 && string.Equals(pair[0].Trim(), "boundary", StringComparison.OrdinalIgnoreCase))
+            {
+                return pair[1].Trim().Trim('"');
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>CRM's limit on requests in one $batch (and in one ExecuteMultiple).</summary>
+    internal const int MaxBatchRequests = 1000;
+
+    /// <summary>
+    /// Sends up to <see cref="MaxBatchRequests"/> write operations in one $batch POST, each as its
+    /// own (non-transactional) part, and returns one result per answered part, in order.
+    /// With <paramref name="continueOnError"/> CRM runs every operation (Prefer:
+    /// odata.continue-on-error); without it CRM stops at the first failure, so the list ends with
+    /// that failure (CRM then also sets the failure's status on the whole $batch response).
+    /// Bodies are never logged except through the opt-in wire log.
+    /// </summary>
+    public async Task<IReadOnlyList<CrmBatchResult>> ExecuteBatchAsync(
+        IReadOnlyList<CrmBatchOperation> operations,
+        bool continueOnError,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(operations);
+        if (operations.Count == 0)
+        {
+            return Array.Empty<CrmBatchResult>();
+        }
+
+        if (operations.Count > MaxBatchRequests)
+        {
+            throw new ArgumentException(
+                $"A CRM $batch takes at most {MaxBatchRequests} requests; got {operations.Count}.", nameof(operations));
+        }
+
+        var batchId = "batch_" + Guid.NewGuid().ToString("N");
+        var body = new StringBuilder();
+        for (var index = 0; index < operations.Count; index++)
+        {
+            var operation = operations[index];
+            body.Append("--").Append(batchId).Append("\r\n")
+                .Append("Content-Type: application/http\r\n")
+                .Append("Content-Transfer-Encoding: binary\r\n")
+                .Append("Content-ID: ").Append(index + 1).Append("\r\n")
+                .Append("\r\n")
+                .Append(operation.Method.Method).Append(' ')
+                .Append(new Uri(_organizationUri, operation.RelativePath).AbsoluteUri)
+                .Append(" HTTP/1.1\r\n");
+            if (operation.Headers is not null)
+            {
+                foreach (var header in operation.Headers)
+                {
+                    body.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
+                }
+            }
+
+            if (operation.Body is not null)
+            {
+                body.Append("Content-Type: application/json; charset=utf-8\r\n")
+                    .Append("\r\n")
+                    .Append(JsonSerializer.Serialize(operation.Body, JsonBodyOptions))
+                    .Append("\r\n");
+            }
+            else
+            {
+                body.Append("\r\n");
+            }
+        }
+
+        body.Append("--").Append(batchId).Append("--\r\n");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(_organizationUri, $"api/data/{ApiVersion}/$batch"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        if (continueOnError)
+        {
+            request.Headers.TryAddWithoutValidation("Prefer", "odata.continue-on-error");
+        }
+
+        request.Content = new StringContent(body.ToString(), Encoding.UTF8);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("multipart/mixed")
+        {
+            Parameters = { new NameValueHeaderValue("boundary", $"\"{batchId}\"") }
+        };
+        LogWireRequest(request);
+
+        using var response = await _http.SendAsync(request, cancellationToken);
+        var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+        var contentType = response.Content.Headers.ContentType;
+        var boundary = string.Equals(contentType?.MediaType, "multipart/mixed", StringComparison.OrdinalIgnoreCase)
+            ? contentType!.Parameters
+                .FirstOrDefault(parameter => string.Equals(parameter.Name, "boundary", StringComparison.OrdinalIgnoreCase))?
+                .Value?
+                .Trim('"')
+            : null;
+        if (string.IsNullOrWhiteSpace(boundary) && responseBody.StartsWith("--", StringComparison.Ordinal))
+        {
+            // Some gateways send the multipart body with another Content-Type on error responses;
+            // the body's first line is still "--<boundary>".
+            var firstLineEnd = responseBody.IndexOfAny(['\r', '\n']);
+            boundary = (firstLineEnd < 0 ? responseBody : responseBody[..firstLineEnd])[2..].Trim();
+        }
+
+        // Without continue-on-error, on-premises CRM stops at the first failing request and gives
+        // the whole $batch that request's status (e.g. 404), while the body is still the normal
+        // multipart answer: the parts that ran, ending with the failure. So a multipart body is
+        // read whatever the outer status; only a non-multipart error means the batch itself failed.
+        if (string.IsNullOrWhiteSpace(boundary))
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                throw CreateFailure(response.StatusCode, responseBody);
+            }
+
+            throw new InvalidOperationException(
+                $"CRM $batch response did not include a multipart boundary. " +
+                $"Content-Type: {contentType?.ToString() ?? "none"}. " +
+                $"Status: {(int)response.StatusCode} {response.StatusCode}.");
+        }
+
+        var results = ParseBatchResponses(responseBody, boundary);
+        if (!response.IsSuccessStatusCode && results.Count == 0)
+        {
+            throw CreateFailure(response.StatusCode, responseBody);
+        }
+
+        return results;
+    }
+
+    /// <summary>The record id CRM reports for a create (OData-EntityId or Location header), if any.</summary>
+    internal static bool TryGetCreatedId(CrmBatchResult result, out Guid id)
+    {
+        foreach (var header in new[] { "OData-EntityId", "Location" })
+        {
+            if (result.Headers.TryGetValue(header, out var value)
+                && Uri.TryCreate(value, UriKind.Absolute, out var uri)
+                && TryExtractRecordId(uri, out id))
+            {
+                return true;
+            }
+        }
+
+        id = Guid.Empty;
+        return false;
     }
 
     private static int IndexOfBlankLine(string text)
@@ -1178,12 +1408,9 @@ public sealed class CrmWebApiClient : IDisposable
             var references = DescribeReferenceBindings(attributes);
             // Property names and redacted lookup bindings only: field values can hold personal
             // data and exception messages end up in logs.
-            throw new HttpRequestException(
+            throw WithContext(ex,
                 $"CRM create for '{entityLogicalName}' failed. Url: {request.RequestUri}. Payload properties: {fields}. " +
-                (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. ") +
-                ex.Message,
-                ex,
-                ex.StatusCode);
+                (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. "));
         }
         if (response.Headers.Location is { } location)
         {
@@ -1285,6 +1512,9 @@ public sealed class CrmWebApiClient : IDisposable
         {
             Content = JsonBody(attributes)
         };
+        // Without If-Match a PATCH to a missing id creates the record (upsert). The SDK's Update
+        // never creates, it fails with "does not exist"; If-Match: * gives the same behaviour.
+        request.Headers.TryAddWithoutValidation("If-Match", "*");
         LogWireRequest(request);
         using var response = await _http.SendAsync(request, cancellationToken);
         try
@@ -1295,12 +1525,9 @@ public sealed class CrmWebApiClient : IDisposable
         {
             var fields = string.Join(", ", attributes.Keys);
             var references = DescribeReferenceBindings(attributes);
-            throw new HttpRequestException(
+            throw WithContext(ex,
                 $"CRM update for '{entityLogicalName}' failed. Url: {request.RequestUri}. Payload properties: {fields}. " +
-                (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. ") +
-                ex.Message,
-                ex,
-                ex.StatusCode);
+                (references.Length == 0 ? string.Empty : $"Lookup bindings: {references}. "));
         }
     }
 
@@ -1565,28 +1792,63 @@ public sealed class CrmWebApiClient : IDisposable
         }
 
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        throw CreateFailure(response.StatusCode, body);
+    }
+
+    /// <summary>
+    /// The exception for a failed CRM call. When CRM answered with its JSON error object the result
+    /// is a <see cref="FaultException{TDetail}"/> of <see cref="OrganizationServiceFault"/> (error
+    /// code, message, inner error), like the SDK; otherwise (IIS pages, gateways) a plain
+    /// <see cref="HttpRequestException"/>. Both carry the HTTP status code.
+    /// </summary>
+    internal static HttpRequestException CreateFailure(HttpStatusCode statusCode, string? body)
+    {
+        body ??= string.Empty;
         var message = body;
+        OrganizationServiceFault? fault = null;
         try
         {
             using var error = JsonDocument.Parse(body);
-            if (error.RootElement.TryGetProperty("error", out var errorObject)
+            if (error.RootElement.ValueKind == JsonValueKind.Object
+                && error.RootElement.TryGetProperty("error", out var errorObject)
+                && errorObject.ValueKind == JsonValueKind.Object
                 && errorObject.TryGetProperty("message", out var errorMessage)
                 && errorMessage.ValueKind == JsonValueKind.String)
             {
                 message = errorMessage.GetString() ?? body;
+                fault = new OrganizationServiceFault { Message = message };
                 if (errorObject.TryGetProperty("code", out var errorCode)
                     && errorCode.ValueKind == JsonValueKind.String
                     && !string.IsNullOrWhiteSpace(errorCode.GetString()))
                 {
                     message += $" (CRM code: {errorCode.GetString()})";
+                    fault.ErrorCode = OrganizationServiceFault.ParseErrorCode(errorCode.GetString()) ?? 0;
                 }
+
                 if (errorObject.TryGetProperty("innererror", out var innerError)
-                    && innerError.ValueKind == JsonValueKind.Object
-                    && innerError.TryGetProperty("message", out var innerMessage)
-                    && innerMessage.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrWhiteSpace(innerMessage.GetString()))
+                    && innerError.ValueKind == JsonValueKind.Object)
                 {
-                    message += $" Inner error: {innerMessage.GetString()}";
+                    if (innerError.TryGetProperty("message", out var innerMessage)
+                        && innerMessage.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(innerMessage.GetString()))
+                    {
+                        message += $" Inner error: {innerMessage.GetString()}";
+                        fault.InnerFault = new OrganizationServiceFault
+                        {
+                            ErrorCode = fault.ErrorCode,
+                            Message = innerMessage.GetString()!
+                        };
+                    }
+
+                    if (innerError.TryGetProperty("type", out var innerType) && innerType.ValueKind == JsonValueKind.String)
+                    {
+                        fault.ErrorDetails["type"] = innerType.GetString();
+                    }
+
+                    if (innerError.TryGetProperty("stacktrace", out var stackTrace) && stackTrace.ValueKind == JsonValueKind.String)
+                    {
+                        fault.TraceText = stackTrace.GetString();
+                    }
                 }
             }
         }
@@ -1611,11 +1873,20 @@ public sealed class CrmWebApiClient : IDisposable
             message = message[..1200];
         }
 
-        throw new HttpRequestException(
-            $"CRM Web API returned HTTP {(int)response.StatusCode} ({response.StatusCode}): {message}",
-            null,
-            response.StatusCode);
+        var text = $"CRM Web API returned HTTP {(int)statusCode} ({statusCode}): {message}";
+        return fault is null
+            ? new HttpRequestException(text, null, statusCode)
+            : new FaultException<OrganizationServiceFault>(fault, text, null, statusCode);
     }
+
+    /// <summary>
+    /// The same failure with <paramref name="context"/> in front of its message, keeping its type
+    /// (a CRM fault stays a <see cref="FaultException{TDetail}"/>) and status code.
+    /// </summary>
+    internal static HttpRequestException WithContext(HttpRequestException failure, string context)
+        => failure is FaultException<OrganizationServiceFault> fault
+            ? new FaultException<OrganizationServiceFault>(fault.Detail, context + fault.Message, fault, fault.StatusCode)
+            : new HttpRequestException(context + failure.Message, failure, failure.StatusCode);
 
     /// <summary>
     /// JSON request body with a known Content-Length. JsonContent streams the body chunked
@@ -1632,6 +1903,26 @@ public sealed class CrmWebApiClient : IDisposable
 }
 
 public sealed record CrmEntitySetInfo(string EntitySetName, string PrimaryIdAttribute);
+
+/// <summary>One write inside a $batch: method, path relative to the org URL, JSON body, extra headers.</summary>
+public sealed record CrmBatchOperation(
+    HttpMethod Method,
+    string RelativePath,
+    IReadOnlyDictionary<string, object?>? Body = null,
+    IReadOnlyDictionary<string, string>? Headers = null);
+
+/// <summary>One embedded response of a $batch answer.</summary>
+public sealed record CrmBatchResult(
+    int StatusCode,
+    string ReasonPhrase,
+    IReadOnlyDictionary<string, string> Headers,
+    string Body)
+{
+    public bool IsSuccess => StatusCode is >= 200 and <= 299;
+
+    /// <summary>The failure as the same exception a single call would throw (a CRM fault when CRM sent one).</summary>
+    public HttpRequestException ToException() => CrmWebApiClient.CreateFailure((HttpStatusCode)StatusCode, Body);
+}
 
 /// <summary>One page of FetchXML results with CRM's paging state, as the SDK's EntityCollection reports it.</summary>
 public sealed record CrmFetchPage(IReadOnlyList<JsonElement> Records, bool MoreRecords, string? PagingCookie)

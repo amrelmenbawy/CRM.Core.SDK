@@ -4,7 +4,7 @@ Excp.Crm is our own small CRM SDK. Code written against it looks like `Microsoft
 
 | Project | Holds |
 |---|---|
-| `Excp.Crm.Sdk` | Public types: `Entity`, `EntityReference`, `OptionSetValue`, `Money`, `AliasedValue`, `IOrganizationService`, `ICrmServiceFactory`, query types, requests/responses, metadata types. No dependencies. |
+| `Excp.Crm.Sdk` | Public types: `Entity`, `EntityReference`, `OptionSetValue`, `Money`, `AliasedValue`, `IOrganizationService` / `IOrganizationServiceAsync`, `ICrmServiceFactory`, query types, requests/responses, metadata types, early-bound attributes, `FaultException<OrganizationServiceFault>`. No dependencies. |
 | `Excp.Crm.WebApi` | `WebApiOrganizationService` (the `IOrganizationService` implementation), `FetchXmlBuilder`, `CrmWebApiClient` (transport, metadata cache, `$batch` fallback), `CrmConnectionOptions`, `CrmApiVersion`, `AddExcpCrm(...)`. |
 | `Excp.Crm.Tests` | Golden FetchXML tests, JSON mapping tests and request-shape tests against a fake CRM (an in-memory `HttpMessageHandler`). None of them talks to a real CRM. |
 
@@ -19,6 +19,12 @@ Excp.Crm is our own small CRM SDK. Code written against it looks like `Microsoft
    | `using Microsoft.Xrm.Sdk.Messages;` | `using Excp.Crm.Sdk.Messages;` |
    | `using Microsoft.Crm.Sdk.Messages;` | `using Excp.Crm.Sdk.Messages;` |
    | `using Microsoft.Xrm.Sdk.Metadata;` | `using Excp.Crm.Sdk.Metadata;` |
+   | `using Microsoft.Xrm.Sdk.Client;` | `using Excp.Crm.Sdk.Client;` (early-bound attributes only; no `OrganizationServiceContext`) |
+
+   CrmSvcUtil-generated classes use fully-qualified names (`[Microsoft.Xrm.Sdk.AttributeLogicalNameAttribute(...)]`,
+   `: Microsoft.Xrm.Sdk.Entity`), so for those files replace the text `Microsoft.Xrm.Sdk` with `Excp.Crm.Sdk`
+   everywhere instead of editing `using` lines. A file that declares `namespace Microsoft.Xrm.Sdk` (extension
+   methods) gets the same replacement.
 
 2. Replace the static service with an injected one.
 
@@ -28,7 +34,11 @@ Excp.Crm is our own small CRM SDK. Code written against it looks like `Microsoft
    | `GlobalCode.GetService(false/null)` | `ICrmServiceFactory.GetService(false/null)` |
    | `GlobalCode.GetService(true)` | Not available yet: throws `NotSupportedException` (user-credential mode comes with the legacy login port) |
 
-3. Keep the sync calls in ported code if that keeps the diff small. New code uses the `...Async` methods.
+3. Keep the sync calls in ported code if that keeps the diff small. New code uses the `...Async` methods
+   (or takes `IOrganizationServiceAsync`).
+
+4. LINQ (`OrganizationServiceContext`, `CreateQuery<T>()`, generated `XrmContext`/`CrmContext`) is not
+   supported. Rewrite those queries as `QueryExpression` and delete the context class.
 
 ```csharp
 // Legacy AddTimeSlot.aspx.cs, unchanged except for the service:
@@ -41,7 +51,7 @@ var result = _crm.Service.RetrieveMultiple(query);
 
 ## Configuration
 
-`Program.cs`: `builder.Services.AddExcpCrm(builder.Configuration);` reads the `Crm` section, validates it at startup, and registers `CrmWebApiClient` (singleton), `IOrganizationService` (scoped) and `ICrmServiceFactory` (scoped).
+`Program.cs`: `builder.Services.AddExcpCrm(builder.Configuration);` reads the `Crm` section, validates it at startup, and registers `CrmWebApiClient` (singleton), `IOrganizationService` and `IOrganizationServiceAsync` (scoped, the same instance) and `ICrmServiceFactory` (scoped).
 
 | Key | Example | Notes |
 |---|---|---|
@@ -72,15 +82,27 @@ var result = _crm.Service.RetrieveMultiple(query);
 
 **SDK helpers:** `Entity.ToEntityReference()`, `Entity.Attributes.Contains(...)`, `EntityCollection(IList<Entity>)`, `EntityCollection[index]`, `EntityCollection.EntityName`, `ExecuteMultipleResponse.IsFaulted`, `ExecuteWorkflowResponse.Id`, `CalculateRollupFieldResponse.Entity`.
 
-**Messages (`Execute`):** `Retrieve` (with `RelatedEntitiesQuery`), `RetrieveMultiple`, `Create`, `Update`, `Delete`, `ExecuteMultiple`, `ExecuteWorkflow`, `CalculateRollupField`, `SetState`, `WhoAmI`, `AddMembersTeam`, `RemoveMembersTeam`, `RetrieveAttribute`, `SetBusinessSystemUser`. A bare `OrganizationRequest` with one of these `RequestName`s and `Parameters` also works. Any other request throws `NotSupportedException`.
+**Messages (`Execute`):** `Retrieve` (with `RelatedEntitiesQuery`), `RetrieveMultiple`, `Create`, `Update`, `Delete`, `ExecuteMultiple`, `ExecuteWorkflow`, `CalculateRollupField`, `SetState`, `WhoAmI`, `AddMembersTeam`, `RemoveMembersTeam`, `RetrieveAttribute`, `SetBusinessSystemUser`, `RetrieveRelationship`. A bare `OrganizationRequest` with one of these `RequestName`s and `Parameters` also works. Any other request throws `NotSupportedException`.
 
 - `CalculateRollupField` calls the Web API function with GET and returns the record with the recalculated column.
 - `SetBusinessSystemUser` calls the action bound to the user; `ReassignPrincipal` is required (the Web API action needs it).
 - `SetState` with `Status = -1` sends only `statecode`, so CRM picks the default status.
-- `ExecuteMultiple` runs the requests one by one (no transaction), honours `ContinueOnError` and `ReturnResponses`, and records per-request faults; cancelling the call throws instead of being recorded as a fault.
+- `ExecuteMultiple` sends runs of `Create` / `Update` / `Delete` as one `$batch` POST (up to 1,000 per batch, larger requests are split), each as its own part, so there is no transaction, as in the SDK. `ContinueOnError` sends `Prefer: odata.continue-on-error`; without it CRM stops at the first failure and nothing after it runs (on-premises CRM then answers the whole `$batch` with the failure's status, e.g. 404; the multipart body is still read). `ReturnResponses` decides whether successes are listed; faults always are, with `RequestIndex`. Other messages, an `Update` that clears a lookup, and a request whose payload cannot be built run on their own, in order. Cancelling the call throws instead of being recorded as a fault. `OrganizationRequest.RequestId` is kept (not sent to CRM).
+- `RetrieveRelationship` reads `RelationshipDefinitions` by `Name` (schema name) or `MetadataId` and returns `OneToManyRelationshipMetadata` or `ManyToManyRelationshipMetadata`. `RetrieveAsIfPublished` is accepted and ignored (the Web API returns the published definition).
+
+**Early-bound classes:** CrmSvcUtil output compiles after the `Microsoft.Xrm.Sdk` → `Excp.Crm.Sdk` replacement.
+
+- `[Client.EntityLogicalName]`, `[AttributeLogicalName]`, `[RelationshipSchemaName]` (with `EntityRole`) and `[assembly: Client.ProxyTypesAssembly]` exist; the last is accepted and ignored.
+- `Entity.Id` is virtual; the protected `SetAttributeValue`, `GetRelatedEntity`/`GetRelatedEntities`, `SetRelatedEntity`/`SetRelatedEntities` work like the SDK's. A navigation property finds records retrieved with `RelatedEntitiesQuery` whether or not the relationship key carries an `EntityRole`.
+- `ToEntity<T>()` returns the same instance when it already is a `T`; otherwise it creates a `T`, copies the id, shares the attribute collection (like the SDK) and copies formatted values, related entities, `KeyAttributes` and `EntityState`. It throws `NotSupportedException` when `T` is for another entity.
+- `Relationship` equality includes `PrimaryEntityRole`, as in the SDK.
+- `KeyAttributes` and `EntityState` exist on `Entity` but are not sent to CRM (no alternate-key writes yet).
+
+**Errors:** when CRM answers with its JSON error, the call throws `FaultException<OrganizationServiceFault>`: `Detail.ErrorCode` is CRM's number (the Web API's `"0x80040217"` becomes `-2147220969`, as on the SOAP endpoint), `Detail.Message`, `Detail.InnerFault`, `Detail.TraceText`. The exception derives from `HttpRequestException` and carries `StatusCode`, so `catch (HttpRequestException)` still catches it. Other failures (IIS pages, gateways, 401) stay plain `HttpRequestException`.
 
 **Writes:** `EntityReference` → `navigation@odata.bind`, `OptionSetValue` → int, `Money` → decimal, `DateTime` → `yyyy-MM-dd` for fields with the *Date Only* behaviour, UTC `...Z` for *User Local* and *Time-Zone Independent* (read from `DateTimeBehavior`, or from `Format` where the org does not expose it). The primary key attribute is dropped from write payloads.
 
+- `Update` sends `If-Match: *`, so updating a record that does not exist fails with "does not exist" (0x80040217) instead of creating it, as in the SDK.
 - Setting a lookup to `null` on `Update` clears it with `DELETE .../nav/$ref` (the Web API ignores `null` binds). On `Create` a null lookup is left out. Null on any other column is sent as `null`.
 - An `EntityCollection` value (activity parties) and an `AliasedValue` are refused with a clear exception instead of being sent wrongly.
 - Create/update error messages name the columns and lookup bindings but never the values, because messages end up in logs.
@@ -96,7 +118,10 @@ var result = _crm.Service.RetrieveMultiple(query);
 | Activity parties (`to`, `from`, `requiredattendees`, ...) | `EntityCollection` of `activityparty` | Not supported on write (throws). |
 | Unaliased link-entity columns | `account1.name` | Same: the layer sends `alias="account1"` (entity name + link number in query order). |
 | Order on `alias.attribute` | Not supported | Sorts inside that link-entity; link sorts apply after the root sorts. |
-| Errors | `FaultException<OrganizationServiceFault>` | `HttpRequestException` carrying the CRM error message and code. |
+| Errors | `FaultException<OrganizationServiceFault>` (System.ServiceModel) | `Excp.Crm.Sdk.FaultException<OrganizationServiceFault>`, same name and `Detail`; it derives from `HttpRequestException`. Non-CRM failures are plain `HttpRequestException`. |
+| `ExecuteMultipleResponseItem.Fault` | `OrganizationServiceFault` | The `Exception` the request failed with (usually a `FaultException<OrganizationServiceFault>`; its `Detail` is the fault). `Fault.Message` works the same. |
+| `ExecuteMultiple` | One SOAP call | One `$batch` POST per 1,000 batchable requests; other requests run separately. A failure of the whole `$batch` POST throws. |
+| LINQ (`OrganizationServiceContext`) | Supported | Not supported: rewrite as `QueryExpression`. |
 | Related entities (`RelatedEntitiesQuery`) | Server-side filter | Read through the navigation property (following `@odata.nextLink`), then filtered, sorted and limited in memory (common operators only; others throw). Filter and sort columns need not be in the `ColumnSet`. |
 | `NoLock` | Honoured | Ignored (no Web API equivalent). |
 | Formatted values | Always returned | Need the `odata.include-annotations` preference, which lists formatted values, lookup logical names and the paging annotations by name. If an org answers that with an empty body, the layer steps down to formatted values only, then to no annotations, and remembers the level **for that org only** (logged once). Without annotations `FormattedValues` stay empty. |

@@ -21,7 +21,11 @@ public class Entity
 
     public string LogicalName { get; set; } = string.Empty;
 
-    public Guid Id { get; set; }
+    /// <summary>
+    /// Primary key. Virtual like the SDK's: CrmSvcUtil-generated classes override it and route the
+    /// setter to their primary-key property.
+    /// </summary>
+    public virtual Guid Id { get; set; }
 
     public AttributeCollection Attributes { get; set; } = new();
 
@@ -30,6 +34,12 @@ public class Entity
 
     /// <summary>Related records retrieved through <see cref="Messages.RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
     public Dictionary<Relationship, EntityCollection> RelatedEntities { get; } = new();
+
+    /// <summary>Alternate-key values, like the SDK's. Not sent to CRM by this layer yet.</summary>
+    public KeyAttributeCollection KeyAttributes { get; set; } = new();
+
+    /// <summary>Change-tracking state, like the SDK's. Not used by this layer.</summary>
+    public EntityState? EntityState { get; set; }
 
     public object? this[string attributeName]
     {
@@ -44,6 +54,157 @@ public class Entity
 
     /// <summary>A reference to this record, like the SDK's <c>Entity.ToEntityReference()</c>.</summary>
     public EntityReference ToEntityReference() => new(LogicalName, Id);
+
+    /// <summary>
+    /// Converts a late-bound record to an early-bound class, like the SDK's <c>ToEntity&lt;T&gt;()</c>:
+    /// the result shares this record's attribute collection and copies its id, formatted values,
+    /// related entities, key attributes and state. Returns this instance when it already is a
+    /// <typeparamref name="T"/>. Throws when <typeparamref name="T"/> declares a different
+    /// <see cref="Client.EntityLogicalNameAttribute"/> than this record's logical name.
+    /// </summary>
+    public T ToEntity<T>() where T : Entity
+    {
+        if (this is T same)
+        {
+            return same;
+        }
+
+        var expectedName = Client.EntityLogicalNameAttribute.Of(typeof(T));
+        if (expectedName is not null
+            && !string.IsNullOrEmpty(LogicalName)
+            && !string.Equals(expectedName, LogicalName, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException(
+                $"Cannot convert a '{LogicalName}' record to {typeof(T).Name}, which is the early-bound class for '{expectedName}'.");
+        }
+
+        T target;
+        try
+        {
+            target = (T)Activator.CreateInstance(typeof(T), nonPublic: true)!;
+        }
+        catch (MissingMethodException ex)
+        {
+            throw new NotSupportedException(
+                $"{typeof(T).Name} needs a parameterless constructor to be used with ToEntity<T>().", ex);
+        }
+
+        CopyTo(target);
+        return target;
+    }
+
+    private void CopyTo(Entity target)
+    {
+        // Same order as the SDK: the generated Id setter writes the primary-key attribute into the
+        // target's own collection, which is then replaced by this record's (shared) collection.
+        target.Id = Id;
+        if (!string.IsNullOrEmpty(LogicalName))
+        {
+            target.LogicalName = LogicalName;
+        }
+
+        target.Attributes = Attributes;
+        target.KeyAttributes = KeyAttributes;
+        target.EntityState = EntityState;
+        target.FormattedValues.Clear();
+        foreach (var formatted in FormattedValues)
+        {
+            target.FormattedValues[formatted.Key] = formatted.Value;
+        }
+
+        target.RelatedEntities.Clear();
+        foreach (var related in RelatedEntities)
+        {
+            target.RelatedEntities[related.Key] = related.Value;
+        }
+    }
+
+    /// <summary>Sets an attribute value; generated early-bound property setters call this.</summary>
+    protected void SetAttributeValue(string attributeLogicalName, object? value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(attributeLogicalName);
+        Attributes[attributeLogicalName] = value;
+    }
+
+    /// <summary>
+    /// The single related record (N:1) stored under the relationship, converted to
+    /// <typeparamref name="TEntity"/>, or null. Generated navigation properties call this.
+    /// </summary>
+    protected TEntity? GetRelatedEntity<TEntity>(string relationshipSchemaName, EntityRole? primaryEntityRole)
+        where TEntity : Entity
+    {
+        var related = GetRelatedCollection(relationshipSchemaName, primaryEntityRole);
+        var first = related?.Entities.FirstOrDefault();
+        return first?.ToEntity<TEntity>();
+    }
+
+    /// <summary>
+    /// The related records (1:N or N:N) stored under the relationship, converted to
+    /// <typeparamref name="TEntity"/>, or null. Generated navigation properties call this.
+    /// </summary>
+    protected IEnumerable<TEntity>? GetRelatedEntities<TEntity>(string relationshipSchemaName, EntityRole? primaryEntityRole)
+        where TEntity : Entity
+    {
+        var related = GetRelatedCollection(relationshipSchemaName, primaryEntityRole);
+        return related?.Entities.Select(entity => entity.ToEntity<TEntity>()).ToList();
+    }
+
+    /// <summary>Stores (or with null, removes) the single related record under the relationship.</summary>
+    protected void SetRelatedEntity<TEntity>(string relationshipSchemaName, EntityRole? primaryEntityRole, TEntity? entity)
+        where TEntity : Entity
+        => SetRelatedEntities(relationshipSchemaName, primaryEntityRole, entity is null ? null : new[] { entity });
+
+    /// <summary>Stores (or with null, removes) the related records under the relationship.</summary>
+    protected void SetRelatedEntities<TEntity>(string relationshipSchemaName, EntityRole? primaryEntityRole, IEnumerable<TEntity>? entities)
+        where TEntity : Entity
+    {
+        ArgumentException.ThrowIfNullOrEmpty(relationshipSchemaName);
+        var key = new Relationship(relationshipSchemaName) { PrimaryEntityRole = primaryEntityRole };
+        if (entities is null)
+        {
+            RelatedEntities.Remove(key);
+            return;
+        }
+
+        var list = entities.Cast<Entity>().ToList();
+        RelatedEntities[key] = new EntityCollection(list) { EntityName = list.FirstOrDefault()?.LogicalName };
+    }
+
+    private EntityCollection? GetRelatedCollection(string relationshipSchemaName, EntityRole? primaryEntityRole)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(relationshipSchemaName);
+        var key = new Relationship(relationshipSchemaName) { PrimaryEntityRole = primaryEntityRole };
+        if (RelatedEntities.TryGetValue(key, out var exact))
+        {
+            return exact;
+        }
+
+        // Records retrieved through RelatedEntitiesQuery are usually keyed without a role
+        // (new Relationship("name")); a generated property asks with one. Accept either.
+        if (primaryEntityRole is not null
+            && RelatedEntities.TryGetValue(new Relationship(relationshipSchemaName), out var withoutRole))
+        {
+            return withoutRole;
+        }
+
+        return null;
+    }
+}
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.EntityState.</summary>
+public enum EntityState
+{
+    Unchanged = 0,
+    Created = 1,
+    Changed = 2
+}
+
+/// <summary>Mirror of Microsoft.Xrm.Sdk.KeyAttributeCollection.</summary>
+public sealed class KeyAttributeCollection : Dictionary<string, object?>
+{
+    public KeyAttributeCollection() : base(StringComparer.OrdinalIgnoreCase)
+    {
+    }
 }
 
 /// <summary>Attribute bag that keeps CRM's case-insensitive logical-name semantics.</summary>
@@ -153,11 +314,21 @@ public sealed class Relationship
 
     public string SchemaName { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Which side of a self-referencing relationship the record is on, like the SDK's.
+    /// Part of equality, as in the SDK.
+    /// </summary>
+    public EntityRole? PrimaryEntityRole { get; set; }
+
     public override bool Equals(object? obj)
         => obj is Relationship other
-           && string.Equals(SchemaName, other.SchemaName, StringComparison.OrdinalIgnoreCase);
+           && string.Equals(SchemaName, other.SchemaName, StringComparison.OrdinalIgnoreCase)
+           && PrimaryEntityRole == other.PrimaryEntityRole;
 
-    public override int GetHashCode() => StringComparer.OrdinalIgnoreCase.GetHashCode(SchemaName ?? string.Empty);
+    public override int GetHashCode()
+        => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(SchemaName ?? string.Empty), PrimaryEntityRole);
+
+    public override string ToString() => SchemaName;
 }
 
 public sealed class EntityReferenceCollection : List<EntityReference>
