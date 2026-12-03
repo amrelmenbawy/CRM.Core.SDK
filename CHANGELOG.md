@@ -18,6 +18,15 @@ only.
 - `RetrieveRelationshipRequest` with `OneToManyRelationshipMetadata` / `ManyToManyRelationshipMetadata`.
 - `IOrganizationServiceAsync` (the async half of `IOrganizationService`), registered by `AddExcpCrm`.
 - `OrganizationRequest.RequestId`.
+- Found while porting Mueen.API to .NET 10:
+  - `RelatedEntityCollection` with the SDK's `Contains(Relationship)`; `Entity.RelatedEntities` is now
+    this type (it derives from the old `Dictionary<Relationship, EntityCollection>`, so existing code compiles).
+  - `Entity.RowVersion`, read from the Web API's `@odata.etag`.
+  - `FormattedValues.Contains(key)`; `Attributes.Contains`'s parameter is now named `key` like the SDK's.
+  - `Entity.ExtensionData` (always null; only so code that names it compiles).
+  - `ConditionExpression.EntityName` (FetchXML `entityname`), for root-filter conditions on a
+    link-entity. A link-entity's logical name maps to its alias; the root entity's name is dropped;
+    anything else, or use inside `LinkCriteria`, throws `NotSupportedException`.
 
 ### Changed
 - `ExecuteMultiple` sends Create / Update / Delete runs as `$batch` posts (up to 1,000 per batch)

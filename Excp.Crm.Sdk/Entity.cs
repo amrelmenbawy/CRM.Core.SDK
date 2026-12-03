@@ -33,7 +33,19 @@ public class Entity
     public FormattedValueCollection FormattedValues { get; } = new();
 
     /// <summary>Related records retrieved through <see cref="Messages.RetrieveRequest.RelatedEntitiesQuery"/>.</summary>
-    public Dictionary<Relationship, EntityCollection> RelatedEntities { get; } = new();
+    public RelatedEntityCollection RelatedEntities { get; } = new();
+
+    /// <summary>
+    /// Row version, like the SDK's: the record's version number from the Web API's
+    /// <c>@odata.etag</c> (W/"12345" → "12345"). Null when CRM did not return one.
+    /// </summary>
+    public string? RowVersion { get; set; }
+
+    /// <summary>
+    /// The SDK's WCF round-trip data (IExtensibleDataObject). Kept so code and AutoMapper profiles
+    /// that name it compile; always null here and never sent to CRM.
+    /// </summary>
+    public object? ExtensionData { get; set; }
 
     /// <summary>Alternate-key values, like the SDK's. Not sent to CRM by this layer yet.</summary>
     public KeyAttributeCollection KeyAttributes { get; set; } = new();
@@ -106,6 +118,7 @@ public class Entity
         target.Attributes = Attributes;
         target.KeyAttributes = KeyAttributes;
         target.EntityState = EntityState;
+        target.RowVersion = RowVersion;
         target.FormattedValues.Clear();
         foreach (var formatted in FormattedValues)
         {
@@ -214,16 +227,30 @@ public sealed class AttributeCollection : Dictionary<string, object?>
     {
     }
 
-    /// <summary>Same as the SDK's <c>Attributes.Contains("name")</c>, which legacy code uses widely.</summary>
-    public bool Contains(string attributeName) => ContainsKey(attributeName);
+    /// <summary>Same as the SDK's <c>Attributes.Contains("name")</c>, which legacy code uses widely.
+    /// The parameter is named <c>key</c> like the SDK's, so <c>Contains(key: "...")</c> compiles.</summary>
+    public bool Contains(string key) => ContainsKey(key);
 }
 
 /// <summary>Formatted display values, mirroring the SDK's string-valued collection.</summary>
+/// <summary>
+/// Mirror of Microsoft.Xrm.Sdk.RelatedEntityCollection: a dictionary keyed by relationship,
+/// with the SDK's <see cref="Contains(Relationship)"/>.
+/// </summary>
+public sealed class RelatedEntityCollection : Dictionary<Relationship, EntityCollection>
+{
+    /// <summary>Same as <see cref="Dictionary{TKey, TValue}.ContainsKey"/> (the SDK's name for it).</summary>
+    public bool Contains(Relationship key) => ContainsKey(key);
+}
+
 public sealed class FormattedValueCollection : Dictionary<string, string>
 {
     public FormattedValueCollection() : base(StringComparer.OrdinalIgnoreCase)
     {
     }
+
+    /// <summary>Same as the SDK's <c>FormattedValues.Contains("name")</c>.</summary>
+    public bool Contains(string key) => ContainsKey(key);
 }
 
 public sealed class EntityReference

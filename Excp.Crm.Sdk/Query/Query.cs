@@ -188,6 +188,13 @@ public sealed class ConditionExpression
 
     public string AttributeName { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Like the SDK's: puts a condition on a link-entity (by its alias, or by its logical name when
+    /// that link-entity has an alias) inside the root filter, e.g. to OR across entities.
+    /// FetchXML's &lt;condition entityname="..."&gt;. Null or the root entity's name means the root entity.
+    /// </summary>
+    public string? EntityName { get; set; }
+
     public ConditionOperator Operator { get; set; }
 
     public List<object?> Values { get; } = new();
